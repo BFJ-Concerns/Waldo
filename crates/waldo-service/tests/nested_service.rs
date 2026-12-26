@@ -9,11 +9,17 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::Rgb;
+use waldo_action::{ActionExecution, ActionExecutor as _};
+use waldo_clipboard::ClipboardExecutor;
 use waldo_endpoints::DesktopEndpoints;
 use waldo_private_desktop::{DesktopSpec, PREREQUISITES, PrivateDesktop};
 use waldo_protocol::{
@@ -924,6 +930,200 @@ async fn paste_keeps_serving_after_a_clipboard_watcher_reads_it() {
         };
         assert_eq!(STANDARD.decode(data_base64).unwrap(), b"previous selection");
         assert_eq!(text.as_deref(), Some("previous selection"));
+    }
+}
+
+/// Reads whatever is copied on a desktop, over and over, as a clipboard
+/// history program does, from a process that is not the application's.
+struct ClipboardHistory {
+    stop: Arc<AtomicBool>,
+    reads: Option<std::thread::JoinHandle<Vec<String>>>,
+}
+
+impl ClipboardHistory {
+    fn start(desktop: &PrivateDesktop) -> Self {
+        let clipboard = ClipboardExecutor::initialise(desktop.endpoints()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let reads = std::thread::spawn(move || {
+            let mut reads = Vec::new();
+            while !stopping.load(Ordering::Relaxed) {
+                let read = clipboard.execute(
+                    &Action::ClipboardRead {
+                        mime_type: CLIPBOARD_MIME.into(),
+                    },
+                    &waldo_controller::test_batch::token(),
+                );
+                if let Ok(ActionExecution {
+                    output: Some(ActionOutput::Clipboard { text, .. }),
+                    ..
+                }) = read
+                {
+                    reads.extend(text);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            reads
+        });
+        Self {
+            stop,
+            reads: Some(reads),
+        }
+    }
+
+    fn end(mut self) -> Vec<String> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.reads.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for ClipboardHistory {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What a person had copied is put back only once the application has come to
+/// its paste, though a clipboard history program has read the text long before,
+/// and the application too, for a history of its own. Neither the end of the
+/// lease nor a later use of the clipboard brings it back sooner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
+async fn an_application_that_comes_to_its_paste_late_is_never_given_what_was_copied_before() {
+    const COPIED: &str = "private to the person";
+    let root = TestDirectory::new("wdlate");
+    let ambient =
+        PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
+    let socket = root.0.join("controller.sock");
+    let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
+    let mut client = connect_daemon(&socket, "late-paste").await;
+    let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
+    let field = root.record("field");
+    let mut app = launch_gtk(
+        &ambient,
+        "late_paste.py",
+        &[field.as_os_str(), OsStr::new("2500")],
+    );
+    let probe = test_probe(&root, "Waldo late paste probe");
+    wait_for_window(&mut client, &desktop, &probe, &mut app).await;
+    eventually("the field to have the focus", || {
+        field.exists().then_some(())
+    })
+    .await;
+    let holds = || fs::read_to_string(&field).unwrap_or_default();
+
+    let before = observe(&mut client, &desktop).await;
+    act(
+        &mut client,
+        &before,
+        vec![Action::ClipboardWrite {
+            mime_type: CLIPBOARD_MIME.into(),
+            data_base64: STANDARD.encode(COPIED),
+        }],
+    )
+    .await;
+    let history = ClipboardHistory::start(&ambient);
+    let paste = |text: &str| {
+        vec![Action::Text {
+            text: text.into(),
+            route: waldo_protocol::TextRoutePreference::ClipboardPaste,
+        }]
+    };
+
+    let before = observe(&mut client, &desktop).await;
+    let result = send_act(&mut client, &before, paste("first")).await;
+    let receipt = &result.receipts[0];
+    assert_eq!(receipt.status, ReceiptStatus::Indeterminate, "{receipt:?}");
+    let error = receipt.error.as_ref().unwrap();
+    assert!(
+        error.message.contains("unavailable for readback"),
+        "{receipt:?}"
+    );
+
+    // The lease ends before the application has come to its paste. The next
+    // paste is by a client that can send a Stop while its Act runs.
+    let released = request(
+        &mut client,
+        ClientMessage::Stop {
+            request_id: RequestId::new(40),
+            request: StopRequest {},
+        },
+    )
+    .await;
+    assert!(
+        matches!(released, ServerMessage::Stopped { .. }),
+        "{released:?}"
+    );
+    eventually("the first paste", || (!holds().is_empty()).then_some(())).await;
+    assert_eq!(holds(), "first");
+    let driver = waldo_socket::PipelinedControllerClient::connect(
+        &socket,
+        ClientId::new("late-paste-stop").unwrap(),
+    )
+    .await
+    .unwrap();
+    let observed = driver
+        .request(observe_output(&desktop, None))
+        .await
+        .unwrap();
+    let ServerMessage::Observed { observation, .. } = observed else {
+        panic!("Observe failed: {observed:?}");
+    };
+    let pending = driver
+        .send(ClientMessage::Act {
+            request_id: RequestId::new(41),
+            request: ActRequest::new(observation.id, paste("second")),
+        })
+        .await;
+    eventually("the second paste chord", || {
+        let asked = fs::read_to_string(field.with_file_name("asked")).unwrap_or_default();
+        (asked.lines().count() == 2).then_some(())
+    })
+    .await;
+    let stopped = driver
+        .request(ClientMessage::Stop {
+            request_id: RequestId::new(42),
+            request: StopRequest {},
+        })
+        .await
+        .unwrap();
+    let ServerMessage::Stopped { result, .. } = stopped else {
+        panic!("Stop failed: {stopped:?}");
+    };
+    assert_eq!(result.cleanup_limitation, None);
+    let ServerMessage::Acted { result, .. } = pending.response().await.unwrap() else {
+        panic!("the stopped Act was not answered");
+    };
+    let error = result.receipts[0].error.as_ref().unwrap();
+    assert_eq!(error.code, ErrorCode::Cancelled, "{error:?}");
+    eventually("the second paste", || (holds() != "first").then_some(())).await;
+    assert_eq!(holds(), "firstsecond");
+
+    // The next use of the clipboard comes before the third paste is asked for.
+    let before = observe(&mut client, &desktop).await;
+    send_act(&mut client, &before, paste("third")).await;
+    let before = observe(&mut client, &desktop).await;
+    let restored = act(
+        &mut client,
+        &before,
+        vec![Action::ClipboardRead {
+            mime_type: CLIPBOARD_MIME.into(),
+        }],
+    )
+    .await;
+    let Some(ActionOutput::Clipboard { text, .. }) = &restored.receipts[0].output else {
+        panic!("no clipboard was read: {restored:?}");
+    };
+    assert_eq!(text.as_deref(), Some(COPIED));
+    assert_eq!(holds(), "firstsecondthird");
+
+    // Both histories had read each text, the application's own before the
+    // field asked for it.
+    let reads = history.end();
+    let own = fs::read_to_string(field.with_file_name("history")).unwrap();
+    for text in ["first", "second", "third"] {
+        assert!(reads.iter().any(|read| read == text), "{text}: {reads:?}");
+        assert!(own.lines().any(|read| read == text), "{text}: {own:?}");
     }
 }
 

@@ -5,9 +5,14 @@
 //! [`DesktopEndpoints`] name and no other, so a clipboard built for a
 //! private desktop never reads or replaces the operator's.
 
+mod paste_wait;
 mod stable_offer;
 
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    thread,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
@@ -17,6 +22,8 @@ use waldo_protocol::{
     Action, ActionOutput, ActionRoute, ClipboardPreservationId, ConnectionId, DrivingSessionId,
     ErrorCode, ProtocolError, TextRoutePreference,
 };
+
+pub use paste_wait::PasteProgress;
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
@@ -52,7 +59,8 @@ pub fn regular_clipboard_is_empty(
 #[derive(Debug)]
 pub struct ClipboardExecutor {
     seat: stable_offer::Seat,
-    preservation: Mutex<PreservationState>,
+    /// Shared with the thread that puts the clipboard back after a paste.
+    preservation: Arc<Mutex<PreservationState>>,
 }
 
 /// Complete bounded clipboard contents retained while a temporary paste is served.
@@ -111,6 +119,11 @@ struct PendingPasteRestore {
 }
 
 impl PreservationState {
+    /// The offer of a paste after which the clipboard is still to be put back.
+    fn awaited_paste(&self) -> Option<&stable_offer::Publication> {
+        self.pending_paste_restore.as_ref()?.owner.as_ref().ok()
+    }
+
     /// The active guard, where `preservation_id` names it and the batch
     /// asking is its owner's, in the driving session that took it, and has
     /// not been stopped. Restoring and keeping a guard take this one rule.
@@ -180,7 +193,7 @@ impl ClipboardExecutor {
     pub fn initialise(endpoints: &DesktopEndpoints) -> Result<Self, ProtocolError> {
         Ok(Self {
             seat: stable_offer::probe(endpoints)?,
-            preservation: Mutex::new(PreservationState::default()),
+            preservation: Arc::default(),
         })
     }
 
@@ -201,6 +214,7 @@ impl ClipboardExecutor {
         &self,
         cancellation: &ExecutionToken,
     ) -> Result<PasteSnapshot, ProtocolError> {
+        self.finish_earlier_paste(cancellation)?;
         self.ensure_mutation_allowed()?;
         let (sources, selection) =
             stable_offer::snapshot_for_paste(&self.seat, MAX_CLIPBOARD_BYTES, cancellation)?;
@@ -274,13 +288,39 @@ impl ClipboardExecutor {
         snapshot.owner()?.confirm_temporary(cancellation)
     }
 
-    /// Checks for a loss the publication worker has observed since confirmation.
-    pub fn check_paste_offer(&self, snapshot: &PasteSnapshot) -> Result<(), ProtocolError> {
-        snapshot.owner()?.check_temporary()
+    /// The last step before the paste chord: checks for a loss the publication
+    /// worker has observed since confirmation, and starts the time that the
+    /// application has to ask for the text. From here on the earlier clipboard
+    /// is put back only once the text was seen in it or that time is up.
+    pub fn expect_paste(&self, snapshot: &PasteSnapshot) -> Result<(), ProtocolError> {
+        let owner = snapshot.owner()?;
+        owner.check_temporary()?;
+        owner.start_paste();
+        Ok(())
     }
 
-    /// Restores only while the paste still owns the clipboard. Stop leaves
-    /// the snapshot for lease cleanup if restoration cannot finish here.
+    /// Starts the application's time afresh now that the chord has gone out,
+    /// which a slow compositor can hold up.
+    pub fn paste_sent(&self, snapshot: &PasteSnapshot) {
+        if let Ok(owner) = snapshot.owner() {
+            owner.start_paste();
+        }
+    }
+
+    /// Records that the text was seen in the application, which then has no
+    /// more need of the offer.
+    pub fn paste_arrived(&self, snapshot: &PasteSnapshot) {
+        if let Ok(owner) = snapshot.owner() {
+            owner.finish_paste();
+        }
+    }
+
+    /// Restores only while the paste still owns the clipboard. Where the
+    /// application may yet ask for the text, that is done in the background
+    /// once its time is up, and whatever uses the clipboard before then waits
+    /// for it. A failure there blocks the clipboard and is reported as the
+    /// lease ends, as one here is. Stop leaves the snapshot for lease cleanup
+    /// if restoration cannot finish here.
     pub fn restore_paste(
         &self,
         snapshot: PasteSnapshot,
@@ -297,15 +337,74 @@ impl ClipboardExecutor {
         let mut state = self.preservation.lock().map_err(|_| {
             ProtocolError::internal("clipboard preservation state lock is poisoned")
         })?;
+        let awaited = owner
+            .as_ref()
+            .ok()
+            .filter(|owner| !cancellation.is_cancelled() && !owner.paste_progress().over)
+            .cloned();
         state.pending_paste_restore = Some(PendingPasteRestore {
             snapshot: snapshot.contents,
             owner,
         });
+        if let Some(owner) = awaited {
+            let preservation = Arc::clone(&self.preservation);
+            let cancellation = cancellation.clone();
+            thread::spawn(move || {
+                // What goes wrong is kept in the state for whoever is next.
+                let _ = Self::restore_after_paste(&preservation, &owner, &cancellation);
+            });
+            return Ok(());
+        }
         Self::restore_pending_paste(
             &mut state,
             Some(cancellation),
             stable_offer::restore_if_owned,
         )
+    }
+
+    /// Puts the clipboard back after the paste that `owner` offers, once that
+    /// owes its application nothing more. A Stop leaves it to the lease's end.
+    fn restore_after_paste(
+        preservation: &Mutex<PreservationState>,
+        owner: &stable_offer::Publication,
+        cancellation: &ExecutionToken,
+    ) -> Result<(), ProtocolError> {
+        owner.wait_for_application(Some(cancellation));
+        if cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        let mut state = preservation.lock().map_err(|_| {
+            ProtocolError::internal("clipboard preservation state lock is poisoned")
+        })?;
+        if !state
+            .awaited_paste()
+            .is_some_and(|pending| pending.is(owner))
+        {
+            return Ok(());
+        }
+        Self::restore_pending_paste(
+            &mut state,
+            Some(cancellation),
+            stable_offer::restore_if_owned,
+        )
+    }
+
+    /// Has the clipboard put back after an earlier paste before anything else
+    /// uses it. Only a Stop is an error here: a failure to put it back blocks
+    /// what it has to by itself.
+    fn finish_earlier_paste(&self, cancellation: &ExecutionToken) -> Result<(), ProtocolError> {
+        let earlier = self
+            .preservation
+            .lock()
+            .ok()
+            .and_then(|state| state.awaited_paste().cloned());
+        if let Some(owner) = earlier {
+            let _ = Self::restore_after_paste(&self.preservation, &owner, cancellation);
+        }
+        if cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        Ok(())
     }
 
     fn restore_pending_paste(
@@ -387,8 +486,8 @@ impl ClipboardExecutor {
         Err(error)
     }
 
-    /// Whether any consumer has received the temporary text.
-    pub fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError> {
+    /// How far the paste whose text is on offer has come.
+    pub fn paste_progress(&self) -> Result<PasteProgress, ProtocolError> {
         let state = self.preservation.lock().map_err(|_| {
             ProtocolError::internal("clipboard preservation state lock is poisoned")
         })?;
@@ -401,7 +500,7 @@ impl ClipboardExecutor {
                 format!("serve temporary paste text: {}", error.message),
                 error.retryable,
             )),
-            None => Ok(publication.transferred()),
+            None => Ok(publication.paste_progress()),
         }
     }
 
@@ -648,6 +747,20 @@ impl ClipboardExecutor {
         }
     }
 
+    /// Waits out what a paste still owes its application, which can come to
+    /// the chord after a Stop or the end of the batch. Nothing is
+    /// locked meanwhile, so the clipboard's state can still be asked for.
+    fn wait_for_pending_paste(&self) {
+        let owner = self
+            .preservation
+            .lock()
+            .ok()
+            .and_then(|state| state.awaited_paste().cloned());
+        if let Some(owner) = owner {
+            owner.wait_for_application(None);
+        }
+    }
+
     /// Retries snapshot restoration. A pending paste without confirmed
     /// ownership gives up its saved contents at this boundary.
     fn cleanup_with(
@@ -656,6 +769,7 @@ impl ClipboardExecutor {
             &ClipboardSnapshot,
         ) -> Result<Option<stable_offer::Publication>, ProtocolError>,
     ) -> Result<(), CleanupFailure> {
+        self.wait_for_pending_paste();
         let mut state = self.preservation.lock().map_err(|_| {
             CleanupFailure::Unconfirmed(ProtocolError::internal(
                 "clipboard preservation state lock is poisoned",
@@ -789,7 +903,9 @@ impl ClipboardExecutor {
     /// clipboard that stopped being served is a restoration failure, which
     /// blocks mutation; an ordinary write's is only reported.
     fn promote_publication_failure(state: &mut PreservationState) {
-        if state.failure.is_some() {
+        // A paste's offer still to be replaced fails for one reader and goes
+        // on being served to the others.
+        if state.failure.is_some() || state.awaited_paste().is_some() {
             return;
         }
         let Some(error) = state
@@ -821,6 +937,8 @@ impl ActionExecutor for ClipboardExecutor {
         if cancellation.is_cancelled() {
             return Err(ActionExecutionFailure::not_executed(cancelled()));
         }
+        self.finish_earlier_paste(cancellation)
+            .map_err(ActionExecutionFailure::not_executed)?;
         match action {
             Action::ClipboardRead { mime_type } => self.read(mime_type, cancellation),
             Action::ClipboardWrite { .. } | Action::ClipboardWriteOffer { .. } => {
@@ -1091,7 +1209,7 @@ mod desktop_directory;
 mod tests {
     use std::{
         process::Command,
-        sync::Mutex,
+        sync::{Arc, Mutex},
         thread,
         time::{Duration, Instant},
     };
@@ -1140,7 +1258,7 @@ mod tests {
     fn unused_seat_executor() -> ClipboardExecutor {
         ClipboardExecutor {
             seat: unreachable_seat("waldo-test-seat-that-does-not-exist"),
-            preservation: Mutex::new(PreservationState::default()),
+            preservation: Arc::default(),
         }
     }
 
@@ -1165,7 +1283,7 @@ mod tests {
                 ),
                 name: "seat0".into(),
             },
-            preservation: Mutex::new(PreservationState::default()),
+            preservation: Arc::default(),
         };
         let token = test_batch::token();
         let retries = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -2501,7 +2619,7 @@ mod tests {
     fn guarded_executor(owner: ConnectionId, session: DrivingSessionId) -> ClipboardExecutor {
         ClipboardExecutor {
             seat: unreachable_seat("seat0"),
-            preservation: Mutex::new(PreservationState {
+            preservation: Arc::new(Mutex::new(PreservationState {
                 next_id: 1,
                 guard: Some(PreservationGuard {
                     id: ClipboardPreservationId::new(1),
@@ -2518,7 +2636,7 @@ mod tests {
                 publication: None,
                 failure: None,
                 publication_failure: None,
-            }),
+            })),
         }
     }
 }

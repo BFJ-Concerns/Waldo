@@ -1121,7 +1121,8 @@ Pointer, keyboard and window actions do not depend on the accessibility bus and
 are still sent; their receipts confirm dispatch only, and an application
 that is not answering may handle what it was sent once it answers again.
 
-A Stop does not wait for the application. It gives up a call that is still
+A Stop does not wait for the application, except for one that may yet ask for
+[the text of a paste](#clipboard-paste). It gives up a call that is still
 unanswered and releases the lease; [A batch a Stop
 interrupts](#a-batch-a-stop-interrupts) says what the receipts then hold.
 Waldo does not end the application.
@@ -1321,7 +1322,8 @@ for such an application:
   text arriving, an application that is slow to answer has up to ten seconds
   more than one that answers promptly.
 
-A Stop ends each of these waits.
+A Stop ends each of these waits. Where it interrupts a paste, the application
+may still be given time to ask for the text ([Clipboard paste](#clipboard-paste)).
 
 ### Clipboard paste
 
@@ -1332,17 +1334,34 @@ has the same limits. The text itself is offered as up to five types, which
 together may not pass 16 MiB, so the longest paste is between 3 and 4 MiB of
 text.
 
-The route offers the text until the paste is confirmed or its deadline expires.
-The application has five seconds to ask for the text. A short field then has
-about a second to show it, and longer where the application is
-[slow to answer](#slow-applications). Other clipboard readers can take a copy during
-that time. Waldo stops writing to a reader that has taken nothing for a second,
-as it does for every clipboard offer it serves, so a reader that stalls can
-end up with only part of the text. Where the driving lease ends before Waldo
-has put the clipboard back, as after a Stop during the paste, Waldo waits for
-no reader at all: one still reading keeps what it has so far.
+The route offers the text until the paste is seen in the field, or for five
+seconds from the paste chord. An application that asks for the text after the
+earlier clipboard is back is given that instead, so it has those five seconds to
+ask. That some program has read the text ends nothing: a clipboard history reads
+each new clipboard at once, and an application can keep one of its own.
 
-When the paste ends, failed or not, Waldo puts back what the clipboard held
+The action itself often ends sooner:
+
+- Where the field can be read, it ends as soon as the text shows. Where the text
+  does not show, a short field has about a second for it once the five are up,
+  and longer where the application is [slow to answer](#slow-applications).
+- Where the field can't be read, as in a terminal or a password field, it ends
+  about a second after the first program has read the text. The text then stays
+  on the clipboard for the rest of the five seconds, while the agent goes on.
+  `Ctrl+V` pressed in that time, by the agent or by you, pastes it again.
+
+Whatever uses the clipboard next waits until the earlier contents are back:
+another paste, and each `clipboard_read`, `clipboard_write`,
+`clipboard_write_offer`, `clipboard_preserve`, `clipboard_restore` and
+`clipboard_keep`. So does the end of the driving lease, and a Stop is answered
+after that. Held keys and buttons are released first.
+
+Waldo stops writing to a reader that has taken nothing for a second, as it does
+for every clipboard offer it serves, so a reader that stalls can end up with
+only part of the text. As the lease ends, once the five seconds are up, Waldo
+waits for no reader at all: one still reading keeps what it has so far.
+
+When that time is over, whether or not the paste failed, Waldo puts back what the clipboard held
 before, while the clipboard still holds the paste's own offer; a program that
 took the clipboard in the meantime keeps it, and the receipt does not change
 for that. That holds for the paste's own restoration. Where the lease also
@@ -1361,7 +1380,8 @@ service, as an upgrade does, leaves the clipboard empty unless a clipboard
 manager kept a copy.
 
 Waldo reports the paste indeterminate when it cannot read the expected value
-back from the focused field, or when restoring the clipboard fails. After a
+back from the focused field, or when restoring the clipboard fails before the
+action ends. A later failure is reported as the lease ends. After a
 restoration that failed, clipboard writes, `clipboard_preserve`,
 `clipboard_keep` and pastes are refused, and what follows depends on how it
 failed:
