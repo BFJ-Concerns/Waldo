@@ -2095,7 +2095,7 @@ rm -f -- "$profile_tmp"
 
 installation_succeeded=true
 if ((${#present_agents[@]} == 0)); then
-    printf 'Installed Waldo, and recorded %s\n' "$profile_file"
+    printf 'Waldo is installed.\n'
     if [[ -z "$proof_desktop_missing" ]]; then
         printf 'Its MCP server works: it returned a picture of a private desktop. No agent has tried it yet.\n'
     else
@@ -2103,14 +2103,21 @@ if ((${#present_agents[@]} == 0)); then
             "$proof_desktop_missing"
     fi
 elif [[ -z "$proof_desktop_missing" ]]; then
-    printf 'Installed Waldo, proved plugin loading and first in-turn MCP image delivery in %s, and recorded %s\n' \
-        "$(joined_names "${proved_agents[@]}")" "$profile_file"
+    printf 'Waldo is installed and works in %s.\n' "$(joined_names "${proved_agents[@]}")"
+    # A rehearsal's service ends with it, so there is nothing to ask for yet.
+    if [[ "$install_mode" == canonical ]]; then
+        printf 'Ask for something to be done in an application, and the agent can do it on a desktop of its own while you carry on with yours. It asks you before it uses your own desktop.\n'
+    fi
 else
-    printf 'Installed Waldo in %s, and recorded %s\n' \
-        "$(joined_names "${proved_agents[@]}")" "$profile_file"
+    printf 'Waldo is installed in %s.\n' "$(joined_names "${proved_agents[@]}")"
     printf 'No agent has tried it yet: that needs a private desktop, and this machine cannot run one (%s). An agent asks you before it uses your own desktop.\n' \
         "$proof_desktop_missing"
 fi
+if [[ "$install_mode" == redirected ]]; then
+    printf 'This was a rehearsal in %s, and its service does not stay running. To remove it, run ./uninstall-local with the same WALDO_INSTALL_ROOT.\n' \
+        "$install_root"
+fi
+printf 'What the installer found on this computer is in %s\n' "$profile_file"
 if [[ "$install_mode" == canonical ]]; then
     printf 'Quit any agent app that is running and open it again. Until then it goes on with the Waldo it started with, if any.\n'
     if ((${#present_agents[@]} > 0)) && [[ ! "$(command -v waldo || true)" -ef "$waldo_bin" ]]; then

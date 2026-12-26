@@ -882,7 +882,10 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(agents["agy"]["version"], "fixture-agy")
         manifest = Path(agents["agy"]["plugin_manifest"]["path"])
         self.assertEqual(manifest, install_root / "home/.gemini/config/plugins/waldo/.antigravity-plugin/plugin.json")
-        self.assertIn("in Claude Code and Antigravity CLI", result.stdout)
+        self.assertIn("Waldo is installed and works in Claude Code and Antigravity CLI.\n", result.stdout)
+        # Its service has gone, so it sends nobody off to use it.
+        self.assertIn(f"This was a rehearsal in {install_root}, ", result.stdout)
+        self.assertNotIn("Ask for something", result.stdout)
         self.assertNotIn("To query this installation from a shell", result.stdout)
         # The rehearsal's linked login does not outlive it.
         self.assertFalse((install_root / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_symlink())
@@ -1027,6 +1030,10 @@ class InstallerTests(unittest.TestCase):
         result, profile, _ = self.rehearsal_entry(agents=("codex",), canonical=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"mcpServers"', result.stdout)
+        self.assertIn("Waldo is installed and works in Codex CLI.\nAsk for something to be done in an application",
+                      result.stdout)
+        self.assertIn("It asks you before it uses your own desktop.\n", result.stdout)
+        self.assertNotIn("rehearsal", result.stdout)
         self.assertIsNone(profile["installation"]["server_proof"])
         self.assertNotIn("mcp query", self.calls())
 
