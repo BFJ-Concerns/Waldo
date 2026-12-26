@@ -55,7 +55,7 @@ pub(crate) fn x11_owner(
     window: &WindowState,
     size: Option<LogicalSize>,
 ) -> X11Owner {
-    let Some(bridge) = window.pid.filter(|pid| is_x11_bridge(*pid)) else {
+    let Some(bridge) = window.pid.filter(|pid| is_bridge(Path::new("/proc"), *pid)) else {
         return X11Owner::NotBridged;
     };
     let Some(title) = window.title.as_deref() else {
@@ -66,13 +66,6 @@ pub(crate) fn x11_owner(
             "the desktop's X server could not be asked who owns it: {error}"
         ))
     })
-}
-
-/// Whether process `pid` is the bridge that shows X11 windows among Niri's.
-/// Niri lists each of them under it, whichever application drew the window,
-/// and it reads the clipboard for them all.
-pub fn is_x11_bridge(pid: u32) -> bool {
-    is_bridge(Path::new("/proc"), pid)
 }
 
 /// Whether process `pid` runs the X11 bridge, judged from the executable

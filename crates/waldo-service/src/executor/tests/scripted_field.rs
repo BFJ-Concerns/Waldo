@@ -271,18 +271,18 @@ fn text_goes_into_a_field_whose_application_is_slow_to_answer() {
 }
 
 #[test]
-fn a_paste_only_another_program_has_read_stays_until_the_application_had_its_time() {
-    // A password field gives no text to show whether the paste arrived.
+fn a_field_is_watched_for_as_long_as_its_application_may_yet_ask_for_the_paste() {
+    // The text was read, perhaps by a clipboard history program.
     let desktop = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
-    desktop.bus.change(|field| field.password = true);
-    desktop.clipboard().owed.store(200, Ordering::Relaxed);
+    let clipboard = desktop.clipboard();
+    clipboard.owed.store(200, Ordering::Relaxed);
     let failure = desktop
         .text(TextRoutePreference::ClipboardPaste, &token())
         .unwrap_err();
-    assert_eq!(failure.error().code, ErrorCode::BackendFailure);
-    let clipboard = desktop.clipboard();
-    assert!(clipboard.restored.load(Ordering::Relaxed));
-    assert!(!clipboard.restored_early.load(Ordering::Relaxed));
+    let message = &failure.error().message;
+    assert!(message.contains("could not confirm"), "{failure:?}");
+    assert_eq!(clipboard.owed.load(Ordering::Relaxed), 0);
+    assert!(!clipboard.arrived.load(Ordering::Relaxed));
 
     // A field that shows the paste needs no more time.
     let reads = AtomicUsize::new(0);
@@ -301,8 +301,19 @@ fn a_paste_only_another_program_has_read_stays_until_the_application_had_its_tim
     desktop
         .text(TextRoutePreference::ClipboardPaste, &token())
         .unwrap();
+    assert!(clipboard.arrived.load(Ordering::Relaxed));
+
+    // A password field shows nothing, so there is nothing to wait for. The
+    // clipboard is told that the paste was not seen, and keeps the text.
+    let desktop = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
+    desktop.bus.change(|field| field.password = true);
+    let clipboard = desktop.clipboard();
+    clipboard.owed.store(usize::MAX, Ordering::Relaxed);
+    desktop
+        .text(TextRoutePreference::ClipboardPaste, &token())
+        .unwrap_err();
     assert!(clipboard.restored.load(Ordering::Relaxed));
-    assert!(!clipboard.restored_early.load(Ordering::Relaxed));
+    assert!(!clipboard.arrived.load(Ordering::Relaxed));
 }
 
 #[test]
