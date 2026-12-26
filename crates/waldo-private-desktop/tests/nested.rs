@@ -196,11 +196,7 @@ fn shows_its_page_alone(program: &str, directory: &Path) -> bool {
         titles().is_some_and(|titles| titles.iter().any(|title| title.starts_with(TITLE)))
     });
     if refused {
-        // Written past the capture of a passing test's output.
-        let _ = writeln!(
-            std::io::stderr(),
-            "{program} left out: this machine refuses it a sandbox"
-        );
+        leave_out(program, "this machine refuses it a sandbox");
         assert_eq!(desktop.end(), None);
         return false;
     }
@@ -224,6 +220,23 @@ fn shows_its_page_alone(program: &str, directory: &Path) -> bool {
     assert_eq!(desktop.end(), None);
     browser.wait().unwrap();
     true
+}
+
+/// Say that a program was not tried, and why. `scripts/gate` names a file for
+/// this, and gives what is in it in its summary.
+fn leave_out(program: &str, reason: &str) {
+    // Written past the capture of a passing test's output.
+    let _ = writeln!(std::io::stderr(), "{program} left out: {reason}");
+    if let Some(summary) = env::var_os("WALDO_TEST_LEFT_OUT") {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(summary)
+            .unwrap()
+            // In one write, since each program is tried on a thread of its own.
+            .write_all(format!("{program}\t{reason}\n").as_bytes())
+            .unwrap();
+    }
 }
 
 /// Every Chromium browser and Electron on `PATH`, one of each. Electron may

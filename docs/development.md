@@ -125,10 +125,10 @@ manager. Some need more besides:
 | The stalled clipboard reader in `nested_service` | What the GTK fixture tests do, and `wl-paste`, from the `wl-clipboard` package |
 | The X11 window tests | What the GTK fixture tests do, and Xwayland and xwayland-satellite with on-demand activation support |
 
-The plain-command test leaves out, by name, a browser that the computer refuses
-a sandbox, which runs on no desktop there. It can show a browser dying for
-drawing with the graphics card only on a computer with an NVIDIA card, so on any
-other the gate says that the test ran in part.
+The plain-command test leaves out a browser that the computer refuses a sandbox,
+which runs on no desktop there, and the gate's summary names it. It can show a
+browser dying for drawing with the graphics card only on a computer with an
+NVIDIA card, so on any other the gate says that the test ran in part.
 
 Run `scripts/gate --private-desktops --all` from the repository root to
 run this stage on its own. It names each omitted test and a missing

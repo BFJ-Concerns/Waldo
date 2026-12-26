@@ -11,8 +11,9 @@
 # Without a Niri session, the gate runs the session tests on a disposable
 # desktop. With --all, the Python suite still runs if that session fails
 # before the suite can run. Live clipboard tests remain opt-in.
-# The final summary names every test left out and why. A full run fails where
-# Cargo ignored a test that this script neither runs nor lists as opt-in.
+# The final summary names every test left out and why, and every browser that a
+# test left out. A full run fails where Cargo ignored a test that this script
+# neither runs nor lists as opt-in.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -131,13 +132,20 @@ bounded() {
 }
 
 run_one_ignored_test() {
-    local name="$1" output
+    local name="$1" output status=0 left_out="$test_directory/left-out" program reason
     shift
-    if ! output=$(bounded 5m cargo test --color never "$@" "$name" -- --ignored --exact); then
-        printf '%s\n' "$output"
-        return 1
-    fi
+    rm -f -- "$left_out"
+    output=$(WALDO_TEST_LEFT_OUT="$left_out" bounded 5m \
+        cargo test --color never "$@" "$name" -- --ignored --exact) || status=$?
     printf '%s\n' "$output"
+    # A test that tries each of several programs adds a line for one it could
+    # not: the program, a tab, and why.
+    if [[ -e "$left_out" ]]; then
+        while IFS=$'\t' read -r program reason; do
+            printf 'Omitted %s from %s (%s)\n' "$program" "$name" "$reason"
+        done <"$left_out" >>"$test_omissions" || return 1
+    fi
+    (( status == 0 )) || return 1
     if [[ "$output" != *"test $name ... ok"* ]]; then
         printf 'Expected the ignored test %s to run and pass.\n' "$name" >&2
         return 1

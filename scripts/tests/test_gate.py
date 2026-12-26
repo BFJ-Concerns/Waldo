@@ -36,9 +36,10 @@ LIVE = tests_run_by("test_live_session")
 
 class GateRunner(unittest.TestCase):
     def run_gate(self, ignored, *args, workspace_status=0, fails="", hangs="",
-                 commands=None, path=None, **variables):
+                 leaves_out="", commands=None, path=None, **variables):
         """Run the gate with a cargo whose command holding `fails` fails, and
-        interrupt it at the one holding `hangs`. `commands` adds others by
+        interrupt it at the one holding `hangs`. The test named `leaves_out`
+        says that it did not try two browsers. `commands` adds others by
         name, each the body of a shell script. Programs of no other name are
         looked for on `path`, or on this process's own."""
         with tempfile.TemporaryDirectory() as directory:
@@ -53,7 +54,11 @@ if [[ -n "$HANGS" && " $* " == *" $HANGS "* ]]; then
 fi
 case "$1 $2" in
     'test --workspace') printf '%s' "$WORKSPACE_TESTS"; exit "$WORKSPACE_STATUS" ;;
-    test*) printf 'test %s ... ok\\n' "${@: -4:1}" ;;
+    test*)
+        if [[ "${@: -4:1}" == "$LEAVES_OUT" ]]; then
+            printf 'chromium\\tno sandbox here\\nelectron40\\tno display\\n' >>"$WALDO_TEST_LEFT_OUT"
+        fi
+        printf 'test %s ... ok\\n' "${@: -4:1}" ;;
 esac
 """)
             for name in ("systemd-analyze", "test-python", "niri"):
@@ -68,6 +73,7 @@ esac
                 "PATH": f"{programs}:{path or os.environ['PATH']}",
                 "FAILS": fails,
                 "HANGS": hangs,
+                "LEAVES_OUT": leaves_out,
                 "REACHED": str(reached),
                 "WORKSPACE_TESTS": "running 3 tests\n" + "".join(
                     f"test {name} ... ignored{reason}\n" for name, reason in ignored
@@ -252,7 +258,7 @@ class GatePrivateDesktopTests(GateRunner):
         "wl-paste": "a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_stop",
     }
 
-    def run_stage(self, required, without=None):
+    def run_stage(self, required, without=None, leaves_out=""):
         with tempfile.TemporaryDirectory() as directory, \
                 socket.socket(socket.AF_UNIX) as bus:
             bus.bind(f"{directory}/bus")
@@ -263,7 +269,7 @@ class GatePrivateDesktopTests(GateRunner):
             commands = {name: body for name, body in PRIVATE_PROGRAMS.items() if name != without}
             return self.run_gate(
                 [], "--private-desktops", "--all", commands=commands, path=tools,
-                XDG_RUNTIME_DIR=directory,
+                leaves_out=leaves_out, XDG_RUNTIME_DIR=directory,
                 WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS="1" if required else "0")
 
     def test_a_strict_run_with_every_prerequisite_runs_every_test(self):
@@ -289,6 +295,16 @@ class GatePrivateDesktopTests(GateRunner):
         result, summary = self.run_stage(required=False, without="wl-paste")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_omitted(summary, self.NEEDED["wl-paste"], "wl-paste")
+
+    def test_a_browser_that_a_test_left_out_is_named_with_why(self):
+        name = "browsers_show_their_page_by_their_plain_command_with_nothing_over_it"
+        self.assertIn(name, PRIVATE)
+        result, summary = self.run_stage(required=True, leaves_out=name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            [line for line in summary.splitlines() if line.startswith("Omitted ")],
+            [f"Omitted chromium from {name} (no sandbox here)",
+             f"Omitted electron40 from {name} (no display)"])
 
     def assert_omitted(self, summary, name, program):
         reason = ("no Chromium browser on PATH" if program == "chromium"

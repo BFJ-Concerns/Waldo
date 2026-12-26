@@ -16,9 +16,9 @@ and runs the Cargo workspace, private desktop, live-session and Python
 launcher tests. CI runs `scripts/gate --all` on every push and pull
 request, including documentation changes. With `--all`, the gate
 continues through later stages after a failure and names failed stages.
-Its closing summary names each test it left out and why, and a full run
-fails where Cargo ignored a test that `scripts/gate` neither runs nor lists
-as opt-in.
+Its closing summary names each test it left out and why, and each browser that
+a test left out. A full run fails where Cargo ignored a test that
+`scripts/gate` neither runs nor lists as opt-in.
 The hosted job has a 60-minute limit.
 
 The gate runs from any shell and needs no Niri login. Its environment
