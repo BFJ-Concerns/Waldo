@@ -2249,8 +2249,9 @@ class InstallerTests(unittest.TestCase):
     def test_relative_codex_auth_source_links_to_the_validated_file(self):
         candidate = self.candidate_plugin()
         cache_home, _ = self.codex_cache(candidate)
-        # Relative to the installer invocation, not to the redirected home.
-        source = os.path.relpath(self.root / "auth.json", REPO)
+        # Relative to the directory the installer is run from, which is this
+        # process's own, and not to the redirected home.
+        source = os.path.relpath(self.root / "auth.json")
         result = self.codex_proof_steps(candidate, cache_home, source)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines()[0], "proved", result.stdout)
