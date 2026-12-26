@@ -11,8 +11,9 @@ things of yours:
 
 - **your desktop**, with everything open on it, windows you are signed in to
   included, or
-- **your saved passwords and signing in as you**, which includes opening a
-  program with your own profile.
+- **your saved passwords and accounts**, which is signing in as you, opening a
+  program with your own profile, and using an account of yours that is already
+  signed in on a private desktop.
 
 You can say no to either. The agent leaves that alone, does what it can
 without it, and tells you what it could not do. To keep it out of the accounts
@@ -28,6 +29,13 @@ agent uses.
 A yes to your passwords and accounts is for all of them, on the agent's
 private desktop as on yours. It lets the agent sign in as you, have a password
 manager fill in a login, or start a program with your own profile.
+
+It also lets the agent use an account that is already signed in on a private
+desktop, such as one you had an agent sign in to and leave open. Once that yes
+has ended, the agent asks again before it uses the account, and so does any other
+agent that comes to that desktop, unless you tell it to use that one. The account
+stays signed in until the program signs out or the desktop ends, and
+`waldo end-desktop` ends one.
 
 The two are separate. An agent allowed to use your desktop can use what is
 already open and signed in there, even if you say no to your passwords and
@@ -151,8 +159,9 @@ installed it elsewhere.
 ## What Waldo can and cannot hold an agent to
 
 For your desktop, Waldo refuses the agent's requests until there is a yes. It
-cannot tell when an agent uses a saved password or signs in as you, so there it
-relies on the agent to ask. It can't read your conversation either, so it relies
+cannot tell when an agent uses a saved password, signs in as you or uses an
+account already signed in on a private desktop, so there it relies on the agent
+to ask. It can't read your conversation either, so it relies
 on the agent to report what you said there: that it may, or that it no longer
 may. To report a yes, the agent has to quote your words and say whether they
 give permission or only give it a job. If you doubt that it has told Waldo to
