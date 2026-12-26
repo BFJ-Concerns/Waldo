@@ -16,8 +16,9 @@ pub enum Subject {
     /// Looking at and working on your desktop, with everything open there,
     /// windows you are signed in to included
     LiveDesktop,
-    /// Using your saved passwords, signing in to anything as you and opening
-    /// programs with your own profile
+    /// Using your saved passwords, signing in to anything as you, opening
+    /// programs with your own profile and using accounts of yours already signed
+    /// in on a private desktop
     Accounts,
 }
 
@@ -56,7 +57,7 @@ pub(crate) fn report(
         ),
         (
             Permission::Accounts,
-            "use your saved passwords, sign in to anything as you or open a program with your own profile",
+            "use your saved passwords, sign in to anything as you, open a program with your own profile or use an account of yours already signed in on a private desktop",
         ),
     ] {
         report.push_str(&if standing.is_given(permission)? {

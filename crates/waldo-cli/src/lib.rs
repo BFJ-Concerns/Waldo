@@ -108,8 +108,9 @@ pub enum Command {
     /// With nothing after it, says what holds now. An agent asks before it
     /// looks at or works on your desktop, even where your own request puts the
     /// work there. A yes covers every window open there, signed in to an
-    /// account or not. It asks separately before it uses a saved password or
-    /// signs in to anything as you.
+    /// account or not. It asks separately before it uses a saved password, signs
+    /// in to anything as you or uses an account of yours already signed in on a
+    /// private desktop.
     Permission {
         #[arg(value_enum, requires = "rule")]
         subject: Option<Subject>,

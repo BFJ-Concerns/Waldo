@@ -145,6 +145,8 @@ the agent open it with your own profile. A job that needs your logins, such as
 finding an order in your webmail, is usually done in your own browser, in front
 of you. If you allow a sign-in on the private desktop instead, it lasts until
 that desktop ends, so a later job on the same desktop finds it still signed in.
+An agent asks before it uses that account, unless your yes still holds or you
+told it to use that one.
 
 On your own desktop, the agent can press buttons and fill in fields in a
 window without taking your keyboard focus, where the application describes

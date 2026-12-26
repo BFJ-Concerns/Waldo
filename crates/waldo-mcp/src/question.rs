@@ -134,10 +134,10 @@ impl Question {
                 "Let the agent use your desktop? It can then see everything open there, windows you are signed in to included, and work in it with your pointer, keyboard and clipboard. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
             [Permission::Accounts] => {
-                "Let the agent use your saved passwords, sign in to anything as you and open programs with your own profile? This is apart from your desktop: if you allow that, the agent can use what is already signed in there, whatever you answer here. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
+                "Let the agent use your saved passwords, sign in to anything as you, open programs with your own profile and use accounts of yours already signed in on a private desktop? This is apart from your desktop: if you allow that, the agent can use what is already signed in there, whatever you answer here. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
             _ => {
-                "Let the agent use your desktop and your saved passwords, and sign in to anything as you? It can then see everything open on your desktop, windows you are signed in to included, work there with your pointer, keyboard and clipboard, and open programs with your own profile. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
+                "Let the agent use your desktop and your saved passwords, and sign in to anything as you? It can then see everything open on your desktop, windows you are signed in to included, work there with your pointer, keyboard and clipboard, open programs with your own profile, and use accounts of yours already signed in on a private desktop. Accepting allows this until you quit the app the agent runs in, or tell the agent to stop."
             }
         }
     }
@@ -602,6 +602,19 @@ mod tests {
         ] {
             let message = Question::about(about).message();
             assert!(message.contains(says), "{message}");
+        }
+    }
+
+    /// Waldo cannot see such an account being used, so the yes that covers it
+    /// has to say that it does.
+    #[test]
+    fn a_question_about_accounts_names_those_signed_in_on_a_private_desktop() {
+        for about in [&[Accounts][..], &[LiveDesktop, Accounts]] {
+            let message = Question::about(about).message();
+            assert!(
+                message.contains("accounts of yours already signed in on a private desktop"),
+                "{message}"
+            );
         }
     }
 
