@@ -55,7 +55,7 @@ const TRANSFER_STALL_LIMIT: Duration = Duration::from_secs(1);
 const DISMISSAL_POLL: Duration = Duration::from_millis(20);
 /// How often a wait that a Stop also ends looks for the Stop.
 const STOP_POLL: Duration = Duration::from_millis(50);
-/// How often a wait for the application pasted into looks for its read.
+/// How often a wait for the application pasted into looks whether it is over.
 const PASTE_POLL: Duration = Duration::from_millis(10);
 const MAX_ROUNDTRIP_EVENTS: usize = 65_536;
 
@@ -726,12 +726,9 @@ pub(crate) fn restore_if_owned(
 }
 
 /// Serves every reader while the paste holds its publication handle.
-/// `application` is the process whose reads are those of the application
-/// pasted into, where one is known.
 pub(crate) fn publish_temporary(
     seat: &Seat,
     representations: Representations,
-    application: Option<u32>,
     mut selection: PasteSelection,
     cancellation: &ExecutionToken,
 ) -> Result<Publication, (ProtocolError, bool)> {
@@ -741,7 +738,7 @@ pub(crate) fn publish_temporary(
     publish_offer(
         seat,
         representations,
-        Some(PasteWait::new(application)),
+        Some(PasteWait::default()),
         Some(cancellation),
         move |deadline| {
             selection.confirm(deadline, &claim_cancellation)?;
@@ -777,7 +774,7 @@ fn publish_offer(
         readers_dismissed: Arc::new(AtomicBool::new(false)),
         scope: temporary.then(Arc::default),
         probe: temporary.then_some(probe_tx),
-        paste: paste.clone(),
+        paste,
     };
     let scope = publication.scope.as_ref().map(Arc::downgrade);
     let prepare_scope = scope.clone();
@@ -798,7 +795,6 @@ fn publish_offer(
                 OfferState {
                     publication: representations,
                     transferred: Some(transferred),
-                    paste,
                     selection_lost: Some(selection_lost),
                     readers_dismissed,
                     #[cfg(test)]
@@ -927,6 +923,11 @@ struct OwnershipProbe {
 }
 
 impl Publication {
+    /// Whether both are handles of one offer.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.transferred, &other.transferred)
+    }
+
     pub(crate) fn paste_progress(&self) -> PasteProgress {
         PasteProgress {
             read: self.transferred.load(Ordering::Acquire),
@@ -941,10 +942,10 @@ impl Publication {
         }
     }
 
-    /// Records that the application is known to have the text.
+    /// Records that the text was seen in the application.
     pub(crate) fn finish_paste(&self) {
         if let Some(paste) = &self.paste {
-            paste.record_taken();
+            paste.record_arrived();
         }
     }
 
@@ -1405,18 +1406,8 @@ impl OfferState {
 
     /// Serves one consumer's request for a type Waldo publishes.
     fn serve_transfer(&mut self, mime_type: &str, fd: OwnedFd) {
-        // Asked first, as the consumer closes its end once it has the text.
-        let pasted = self
-            .paste
-            .clone()
-            .filter(|paste| paste.is_for_application(&fd));
         match serve_publication(&self.publication, mime_type, fd, &self.readers_dismissed) {
-            Ok(Transfer::Completed) => {
-                self.record_completed_transfer();
-                if let Some(paste) = pasted {
-                    paste.record_taken();
-                }
-            }
+            Ok(Transfer::Completed) => self.record_completed_transfer(),
             Ok(Transfer::Abandoned) => {}
             Err(error) => self.publication_failure = Some(error),
         }
@@ -1492,7 +1483,6 @@ struct OfferState {
     readers_dismissed: Arc<AtomicBool>,
     publication_failure: Option<ProtocolError>,
     transferred: Option<Arc<AtomicBool>>,
-    paste: Option<Arc<PasteWait>>,
     device_finished: bool,
 }
 
@@ -2493,7 +2483,7 @@ mod tests {
         let cancellation = &waldo_controller::test_batch::token();
         let mut paste = executor.snapshot_for_paste(cancellation).unwrap();
         executor
-            .offer_paste_text(&"a".repeat(2 * 1024 * 1024), None, &mut paste, cancellation)
+            .offer_paste_text(&"a".repeat(2 * 1024 * 1024), &mut paste, cancellation)
             .unwrap();
 
         let (client, _device) = super::open_device(

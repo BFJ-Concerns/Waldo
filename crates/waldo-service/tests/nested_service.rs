@@ -984,8 +984,9 @@ impl Drop for ClipboardHistory {
 }
 
 /// What a person had copied is put back only once the application has come to
-/// its paste, though a clipboard history program has read the text long
-/// before, and though a Stop has ended the Act in the meantime.
+/// its paste, though a clipboard history program has read the text long before,
+/// and the application too, for a history of its own. Neither the end of the
+/// lease nor a later use of the clipboard brings it back sooner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Niri, Xvfb, AT-SPI, GTK 4 PyGObject and a systemd user manager"]
 async fn an_application_that_comes_to_its_paste_late_is_never_given_what_was_copied_before() {
@@ -1038,9 +1039,9 @@ async fn an_application_that_comes_to_its_paste_late_is_never_given_what_was_cop
         error.message.contains("unavailable for readback"),
         "{receipt:?}"
     );
-    assert_eq!(holds(), "first");
 
-    // The next paste is by a client that can send a Stop while it waits.
+    // The lease ends before the application has come to its paste. The next
+    // paste is by a client that can send a Stop while its Act runs.
     let released = request(
         &mut client,
         ClientMessage::Stop {
@@ -1053,6 +1054,8 @@ async fn an_application_that_comes_to_its_paste_late_is_never_given_what_was_cop
         matches!(released, ServerMessage::Stopped { .. }),
         "{released:?}"
     );
+    eventually("the first paste", || (!holds().is_empty()).then_some(())).await;
+    assert_eq!(holds(), "first");
     let driver = waldo_socket::PipelinedControllerClient::connect(
         &socket,
         ClientId::new("late-paste-stop").unwrap(),
@@ -1096,8 +1099,9 @@ async fn an_application_that_comes_to_its_paste_late_is_never_given_what_was_cop
     eventually("the second paste", || (holds() != "first").then_some(())).await;
     assert_eq!(holds(), "firstsecond");
 
-    let reads = history.end();
-    assert!(reads.iter().any(|text| text == "second"), "{reads:?}");
+    // The next use of the clipboard comes before the third paste is asked for.
+    let before = observe(&mut client, &desktop).await;
+    send_act(&mut client, &before, paste("third")).await;
     let before = observe(&mut client, &desktop).await;
     let restored = act(
         &mut client,
@@ -1111,6 +1115,16 @@ async fn an_application_that_comes_to_its_paste_late_is_never_given_what_was_cop
         panic!("no clipboard was read: {restored:?}");
     };
     assert_eq!(text.as_deref(), Some(COPIED));
+    assert_eq!(holds(), "firstsecondthird");
+
+    // Both histories had read each text, the application's own before the
+    // field asked for it.
+    let reads = history.end();
+    let own = fs::read_to_string(field.with_file_name("history")).unwrap();
+    for text in ["first", "second", "third"] {
+        assert!(reads.iter().any(|read| read == text), "{text}: {reads:?}");
+        assert!(own.lines().any(|read| read == text), "{text}: {own:?}");
+    }
 }
 
 #[tokio::test]

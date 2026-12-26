@@ -4,9 +4,7 @@ use std::{
     time::Duration,
 };
 
-use waldo_accessibility::{
-    AccessibilityBackend, PasteReadback, Patience, SLOW_LIMIT, is_x11_bridge,
-};
+use waldo_accessibility::{AccessibilityBackend, PasteReadback, Patience, SLOW_LIMIT};
 use waldo_action::{ActionExecution, ActionExecutionFailure, ActionExecutor};
 use waldo_clipboard::{ClipboardExecutor, PasteProgress};
 use waldo_controller::{BackendCleanup, ExecutionToken};
@@ -25,7 +23,6 @@ pub(crate) trait PasteClipboard: ActionExecutor {
     fn offer_paste_text(
         &self,
         text: &str,
-        application: Option<u32>,
         snapshot: &mut Self::Snapshot,
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure>;
@@ -57,11 +54,10 @@ impl PasteClipboard for ClipboardExecutor {
     fn offer_paste_text(
         &self,
         text: &str,
-        application: Option<u32>,
         snapshot: &mut Self::Snapshot,
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
-        self.offer_paste_text(text, application, snapshot, cancellation)
+        self.offer_paste_text(text, snapshot, cancellation)
     }
     fn confirm_paste_offer(
         &self,
@@ -388,9 +384,6 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
         };
         Ok(TextFocus {
             window: snapshot.focused_window.clone(),
-            application: window
-                .and_then(|window| window.pid)
-                .filter(|process| !is_x11_bridge(*process)),
             element,
         })
     }
@@ -531,9 +524,7 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
                 ProtocolError::cancelled("clipboard paste was cancelled before publication"),
             ));
         }
-        if let Err(failure) =
-            clipboard.offer_paste_text(text, focus.application, &mut snapshot, cancellation)
-        {
+        if let Err(failure) = clipboard.offer_paste_text(text, &mut snapshot, cancellation) {
             return match failure {
                 ActionExecutionFailure::NotExecuted { .. } => Err(failure),
                 ActionExecutionFailure::Indeterminate { .. } => {
@@ -598,10 +589,6 @@ impl<C: PasteClipboard, K: PasteKeyboard> DesktopActionExecutor<C, K> {
 /// grounded, and the field is found as the action runs.
 struct TextFocus {
     window: Option<WindowId>,
-    /// The process whose clipboard reads are the window's own. The X11 bridge
-    /// is none, as it reads for every X11 program, a clipboard history among
-    /// them.
-    application: Option<u32>,
     element: Result<ElementHandle, String>,
 }
 
@@ -636,7 +623,7 @@ fn field_answer<T>(
     })
 }
 
-/// How long a paste may take to be seen in the field once it was taken, and
+/// How long a paste may take to be seen in the field once it was asked for, and
 /// longer where the application is slow to answer.
 const PASTE_DEADLINE: Duration = Duration::from_secs(1);
 /// How much longer each character the field will hold gives a paste, since an
@@ -652,8 +639,11 @@ fn paste_deadline(characters: usize) -> Duration {
 }
 
 /// Waits for the paste to show in the field, from the first read of its text
-/// by any program. It is given up only once the application has taken the text,
-/// or had its time to, and has then had its time to show it.
+/// by any program. That read may not be the application's, so the field is
+/// watched until the application has had its time to ask, and then its time to
+/// show the text. Where the field can't be read there is nothing to watch for,
+/// and the wait ends soon after the first read. The text stays on offer for
+/// the application all the same.
 fn wait_for_paste(
     clipboard: &impl PasteClipboard,
     readback: &PasteReadback,
@@ -670,10 +660,11 @@ fn wait_for_paste(
             return Err(unconfirmed_paste(true, readback));
         }
         let paste = clipboard.paste_progress()?;
-        if paste.over && patience.is_none() {
-            if !paste.read {
-                return Err(unconfirmed_paste(false, readback));
-            }
+        if paste.over && !paste.read {
+            return Err(unconfirmed_paste(false, readback));
+        }
+        let unreadable = matches!(readback, PasteReadback::Unavailable(_));
+        if patience.is_none() && (paste.over || unreadable && paste.read) {
             patience = Some(Patience::new(match readback {
                 PasteReadback::Expected(evidence) => paste_deadline(evidence.characters_expected()),
                 PasteReadback::Unavailable(_) => PASTE_DEADLINE,
@@ -1079,13 +1070,10 @@ mod tests {
         confirmed: AtomicBool,
         restored: AtomicBool,
         forgotten: AtomicBool,
-        /// How many more looks find that only another program has read the
+        /// How many more looks find that the application may yet ask for the
         /// paste's text.
         owed: AtomicUsize,
         arrived: AtomicBool,
-        /// Whether the application could still have asked for the text as the
-        /// clipboard was put back.
-        restored_early: AtomicBool,
     }
 
     impl waldo_action::ActionExecutor for TestClipboard {
@@ -1122,7 +1110,6 @@ mod tests {
         fn offer_paste_text(
             &self,
             _: &str,
-            _: Option<u32>,
             _: &mut (),
             _: &waldo_controller::ExecutionToken,
         ) -> Result<(), ActionExecutionFailure> {
@@ -1165,9 +1152,6 @@ mod tests {
             _: &waldo_controller::ExecutionToken,
         ) -> Result<(), ProtocolError> {
             self.restored.store(true, Ordering::Relaxed);
-            let owed = self.owed.load(Ordering::Relaxed) > 0;
-            let early = owed && !self.arrived.load(Ordering::Relaxed);
-            self.restored_early.store(early, Ordering::Relaxed);
             self.restore_failure.clone().map_or(Ok(()), Err)
         }
         fn clipboard_limitation(&self) -> Option<String> {

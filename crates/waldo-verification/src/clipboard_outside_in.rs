@@ -864,6 +864,9 @@ fn find(
         text_routes.push(evidence);
     }
     write_stage(&options.evidence_directory, "text_routes_verified")?;
+    // A paste that could not be read back is given longer to be asked for than
+    // its Act takes.
+    wait_for_clipboard(&seat, &before)?;
     let cancellation_before = clipboard_inventory(&seat)?;
     let cancellation_observation = observe_without_accessibility(
         &mut harness.mcp,

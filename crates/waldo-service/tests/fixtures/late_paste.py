@@ -1,5 +1,9 @@
 """A password field that comes to its paste late, as a busy application does.
 
+It keeps a clipboard history of its own: it reads each new clipboard a while
+after it hears of it, which is after the paste chord and before the paste, and
+adds what it read as a line to the file `history` beside the record.
+
 The first path keeps what the field holds. The second number is how many
 milliseconds pass between Control+V and the field asking for the clipboard.
 Each Control+V adds a line to the file `asked` beside the record.
@@ -37,6 +41,24 @@ def activate(app):
             return True
         return False
 
+    clipboard = window.get_display().get_clipboard()
+
+    def remember(clipboard, result):
+        try:
+            text = clipboard.read_text_finish(result)
+        except GLib.Error:
+            return  # replaced as it was read, or no text
+        with record.with_name("history").open("a") as history:
+            history.write(f"{text}\n")
+
+    def changed(clipboard):
+        def read():
+            clipboard.read_text_async(None, remember)
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(350, read)
+
+    clipboard.connect("changed", changed)
     keys = Gtk.EventControllerKey()
     keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
     keys.connect("key-pressed", key_pressed)
