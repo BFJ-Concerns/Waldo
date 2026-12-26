@@ -1405,13 +1405,16 @@ pastes are refused, and what follows depends on how it failed:
   clipboard action, which goes ahead where that succeeds, and again at lease end,
   when it can still check ownership. Stop also defers restoration to lease end.
   The clipboard's `limitation` in Query explains why writes are blocked.
-- If restoration begins writing and fails, or the attempt at lease end
-  fails, Waldo gives up. It tries to withdraw only its own offer by
-  disconnecting the source, and discards the saved contents and any
-  `clipboard_preserve` guard, whose snapshot is then not put back. It
-  gives no confirmation of what the clipboard now holds. A failed
-  withdrawal can leave the pasted text on offer. The next lease can write
-  again.
+- If restoration begins writing and fails, Waldo does not try it again. It tries to
+  withdraw only its own offer by disconnecting the source. A `clipboard_preserve`
+  guard is kept until the lease ends, and can still be restored until then.
+  Where none has been by the end of the lease, Waldo discards the saved contents
+  and the guard, whose snapshot is then not put back.
+- If the attempt at lease end fails, Waldo withdraws and discards in the same way.
+
+After either failure Waldo gives no confirmation of what the clipboard now holds,
+and a failed withdrawal can leave the pasted text on offer. The next lease can
+write again.
 
 A `clipboard_restore` of a preservation the lease holds still runs while the
 refusals last, and lifts them where it succeeds.
