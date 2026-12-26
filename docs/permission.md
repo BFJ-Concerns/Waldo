@@ -128,12 +128,15 @@ do, because nobody is there to answer the question.
 
 ## See or take back what you allowed
 
-To stop an agent, tell it to stop, or quit the app it runs in. If it is in the
-middle of something,
+To stop an agent, tell it to stop, or quit the app it runs in. That ends a yes
+you gave it, and it asks you before it goes on another time. An always stands:
+the agent stops what it is doing, and it or any other can use your desktop for
+the next thing you ask of it.
+
+If the agent is in the middle of something,
 [Taking back control](../README.md#taking-back-control) says how to interrupt
-it. That ends a yes you gave it, and it asks you before it goes on another time.
-An always stands: the agent stops what it is doing, and it or any other can use
-your desktop for the next thing you ask of it.
+it. Interrupting it does not end a yes, so tell it to stop as well if you want to
+be asked again.
 
 To take back an always, tell an agent that it may no longer use your desktop, or
 your passwords and accounts, as in "you may not use my desktop any more". That

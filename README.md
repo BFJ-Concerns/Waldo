@@ -174,6 +174,10 @@ Waldo is still acting, stop it from a terminal:
   That ends every private desktop too. Waldo starts again with your next
   graphical session, or with `systemctl --user start waldod`.
 
+Interrupting an agent does not take back a yes you gave it.
+[Giving an agent permission](docs/permission.md#see-or-take-back-what-you-allowed)
+says what does.
+
 Once an agent has been idle for 30 seconds, Waldo lets go of any key or button
 it was still holding. `WALDO_LEASE_IDLE_TIMEOUT_SECONDS` changes how long that
 is.
