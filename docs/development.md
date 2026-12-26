@@ -130,6 +130,10 @@ which runs on no desktop there, and the gate's summary names it. It can show a
 browser dying for drawing with the graphics card only on a computer with an
 NVIDIA card, so on any other the gate says that the test ran in part.
 
+A browser keeps its profile among the files of the private desktop it is shown
+on. These are removed when the test ends, even where a time limit, Ctrl+C or
+SIGKILL ends it.
+
 Run `scripts/gate --private-desktops --all` from the repository root to
 run this stage on its own. It names each omitted test and a missing
 prerequisite. A failed prerequisite probe, a test that fails and an
