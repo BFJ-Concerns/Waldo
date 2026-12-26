@@ -188,7 +188,7 @@ fn paste_leaves_a_new_clipboard_owner_in_place() {
     let late_owner = start_owner(b"late replacement");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        if let Err(error) = executor.check_paste_offer(&snapshot) {
+        if let Err(error) = executor.expect_paste(&snapshot) {
             assert!(error.message.contains("clipboard ownership changed"));
             break;
         }

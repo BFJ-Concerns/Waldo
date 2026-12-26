@@ -171,7 +171,7 @@ clipboard that could not be given back fails the circuit, and so does any
 other check its summary names. Each is reported, whichever others failed. A read
 that gets no answer fails with its time limit instead of holding the
 campaign. The cancelled paste counts only where the Stop came while it was
-waiting. On a machine so busy that the paste ran out its own second first,
+waiting. On a machine so busy that the paste ran out its own time first,
 the check fails and says so.
 
 ### The mixed-application task

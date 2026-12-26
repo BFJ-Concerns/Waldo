@@ -681,6 +681,8 @@ test_private_desktops() {
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites paste_keeps_serving_after_a_clipboard_watcher_reads_it \
         "$gtk_runtime" -p waldo-service --test nested_service
+    test_with_prerequisites an_application_that_comes_to_its_paste_late_is_never_given_what_was_copied_before \
+        "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites a_read_receipt_names_the_type_read_and_a_refusal_its_code \
         "$gtk_runtime" -p waldo-service --test nested_service
     test_with_prerequisites text_entry_finds_the_focus_input_gave_without_observing_it \
