@@ -239,8 +239,9 @@ cursor in an empty cell. An underline, or a block over a character, counts as a
 change. Where two frames differ in nothing but one cell, Waldo watches it for up
 to a second, and `frame_changed` does not hold if it turns back. If it does turn
 back but the earlier frame shows no cursor in that cell, as when a space has just
-been typed, Waldo cannot tell whether the cursor has moved there. `frame_state`
-is then `changing`, and the outcome `inconclusive`.
+been typed, Waldo cannot tell whether the cursor has moved there. The outcome is
+then `inconclusive`, and `frame_state` is `changing` unless Act compared no
+frames.
 
 A Stop or a cancellation that comes before verification begins skips it. One
 that arrives while the predicates are being checked gives a result whose
@@ -1319,6 +1320,10 @@ for such an application:
 - Before text goes into a field, Waldo asks whether the field still has the
   focus. It waits up to ten seconds for all of the answer, and up to two for
   each question. Where one goes unanswered, no text is entered.
+- The search for the field that has the focus comes before that, and ends after
+  about a second. Where it has not found the field by then, `automatic` types the
+  text, or pastes it where it holds a line break or a tab, and checks only that
+  the window still has the focus.
 - Where Waldo waits for a window to show something, as the focus moving or the
   text arriving, an application that is slow to answer has up to ten seconds
   more than one that answers promptly.
@@ -1335,34 +1340,44 @@ has the same limits. The text itself is offered as up to five types, which
 together may not pass 16 MiB, so the longest paste is between 3 and 4 MiB of
 text.
 
-The route offers the text until the paste is seen in the field, or for five
-seconds from the paste chord. An application that asks for the text after the
-earlier clipboard is back is given that instead, so it has those five seconds to
-ask. That some program has read the text ends nothing: a clipboard history reads
-each new clipboard at once, and an application can keep one of its own.
+The route offers the text until the paste is seen in the field, and otherwise
+for at least five seconds from the paste chord. An application that asks for the
+text after the earlier clipboard is back is given that instead, so it has those
+five seconds to ask. That some program has read the text does not end the offer:
+a clipboard history reads each new clipboard at once, and an application can keep
+one of its own.
 
-The action itself often ends sooner:
+When the action ends, and how long the text stays on the clipboard, depend on the
+field:
 
-- Where the field can be read, it ends as soon as the text shows. Where the text
-  does not show, a short field has about a second for it once the five are up,
-  and longer where the application is [slow to answer](#slow-applications).
-- Where the field can't be read, as in a terminal or a password field, it ends
-  about a second after the first program has read the text. The text then stays
-  on the clipboard for the rest of the five seconds, while the agent goes on.
-  `Ctrl+V` pressed in that time, by the agent or by you, pastes it again.
+- Where the field can be read, the action ends as soon as the text shows, and the
+  offer with it. Where the text does not show by the time the five seconds are up,
+  and no program has read it, both end then. If one has, Waldo goes on looking,
+  and the text stays on the clipboard until it gives up. That is about a second
+  more for a short field, and longer for a long one or where the application is
+  [slow to answer](#slow-applications).
+- Where the field can't be read, as in a terminal or a password field, the action
+  ends about a second after the first program has read the text, or once the five
+  seconds are up where none has. After an earlier end the text stays on the
+  clipboard for the rest of the five seconds, while the agent goes on.
+
+`Ctrl+V` pressed while the text is on the clipboard, by the agent or by you,
+pastes it again.
 
 Whatever uses the clipboard next waits until the earlier contents are back:
 another paste, and each `clipboard_read`, `clipboard_write`,
 `clipboard_write_offer`, `clipboard_preserve`, `clipboard_restore` and
 `clipboard_keep`. So does the end of the driving lease, and a Stop is answered
-after that. Held keys and buttons are released first.
+after that. Keys and buttons held on the paste's desktop are released first. A Stop
+that ends leases on several desktops ends them one after another, so what is held
+on a later one is released only once an earlier one has finished.
 
 Waldo stops writing to a reader that has taken nothing for a second, as it does
 for every clipboard offer it serves, so a reader that stalls can end up with
 only part of the text. As the lease ends, once the five seconds are up, Waldo
 waits for no reader at all: one still reading keeps what it has so far.
 
-When that time is over, whether or not the paste failed, Waldo puts back what the clipboard held
+Once the offer is over, whether or not the paste failed, Waldo puts back what the clipboard held
 before, while the clipboard still holds the paste's own offer; a program that
 took the clipboard in the meantime keeps it, and the receipt does not change
 for that. That holds for the paste's own restoration. Where the lease also
@@ -1382,13 +1397,13 @@ manager kept a copy.
 
 Waldo reports the paste indeterminate when it cannot read the expected value
 back from the focused field, or when restoring the clipboard fails before the
-action ends. A later failure is reported as the lease ends. After a
-restoration that failed, clipboard writes, `clipboard_preserve`,
-`clipboard_keep` and pastes are refused, and what follows depends on how it
-failed:
+action ends. A later failure is reported as the lease ends. While a failed
+restoration stands, clipboard writes, `clipboard_preserve`, `clipboard_keep` and
+pastes are refused, and what follows depends on how it failed:
 
-- If restoration fails before writing, Waldo retries at lease end when
-  it can still check ownership. Stop also defers restoration to lease end.
+- If restoration fails before writing, Waldo retries at the next paste or
+  clipboard action, which goes ahead where that succeeds, and again at lease end,
+  when it can still check ownership. Stop also defers restoration to lease end.
   The clipboard's `limitation` in Query explains why writes are blocked.
 - If restoration begins writing and fails, or the attempt at lease end
   fails, Waldo gives up. It tries to withdraw only its own offer by
