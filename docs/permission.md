@@ -126,6 +126,12 @@ may, or allow every agent beforehand with
 `waldo permission live-desktop always`. A request that only gives the job won't
 do, because nobody is there to answer the question.
 
+If the job also needs a login or a saved password, that takes a yes of its own.
+Tell the agent in the request which login to use, or that it may use your
+passwords and accounts, or run `waldo permission accounts always` beforehand.
+[See or take back what you allowed](#see-or-take-back-what-you-allowed) says how
+to go back to being asked.
+
 ## See or take back what you allowed
 
 To stop an agent, tell it to stop, or quit the app it runs in. That ends a yes
@@ -151,10 +157,14 @@ waldo permission live-desktop ask
 waldo permission accounts ask
 ```
 
-The command changes what the agents of the same installation go by, whichever
-shell you run it in. The change holds from an agent's next request. It does not end a plain yes,
-which holds until you quit the app or tell the agent to stop. Put `always` in
-place of `ask` to allow something for good.
+The command applies to every agent that uses Waldo on this computer, whichever
+shell you run it in, and holds from an agent's next request. It does not end a
+plain yes, which holds until you quit the app or tell the agent to stop. Put
+`always` in place of `ask` to allow something for good.
+
+If you have installed Waldo more than once with different configuration
+directories, each installation keeps permissions of its own. Run the `waldo` of
+the one you mean.
 
 If your shell cannot find `waldo`, it is in `~/.cargo/bin` unless you
 installed it elsewhere.
