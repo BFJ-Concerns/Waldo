@@ -146,8 +146,9 @@ pub(crate) enum Subject {
     /// use, since it opens in the copy they are running.
     LiveDesktop,
     /// The user's saved passwords, signing in as them, and programs opened on
-    /// their own profile, on either kind of desktop. What they are already
-    /// signed in to on their screen is `live_desktop`.
+    /// their own profile, on either kind of desktop. Also accounts of theirs
+    /// already signed in on a private desktop. What they are already signed in
+    /// to on their own screen is `live_desktop`.
     Accounts,
 }
 
