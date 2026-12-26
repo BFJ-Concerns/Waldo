@@ -1,0 +1,118 @@
+"""Run suites of the test's own through scripts/run-python-tests.py."""
+
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+RUNNER = Path(__file__).resolve().parents[1] / "run-python-tests.py"
+
+
+class RunPythonTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="waldo-suite-")))
+        self.suite = self.root / "tests"
+        self.suite.mkdir()
+
+    def run_suite(self, *options, **modules):
+        """Run these modules as a suite, each given as its source."""
+        for name, source in modules.items():
+            (self.suite / f"{name}.py").write_text(source)
+        return subprocess.run(
+            [sys.executable, str(RUNNER), "--tests", str(self.suite), *options],
+            cwd=self.root, capture_output=True, text=True, timeout=60)
+
+    def lines(self, name):
+        return (self.root / name).read_text().splitlines()
+
+    def test_every_test_is_counted_whatever_becomes_of_the_others(self):
+        result = self.run_suite(
+            "--jobs", "2", "--found", "found", "--ended", "ended", "--omissions", "omissions",
+            test_sample="""import os
+import signal
+import subprocess
+import unittest
+
+class Sample(unittest.TestCase):
+    def test_dies(self):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    def test_fails(self):
+        subprocess.run(["echo", "said by a program"], check=True)
+        self.assertEqual(1, 2, "the reason")
+
+    def test_fails_in_part(self):
+        with self.subTest(part="second"):
+            self.fail("only this part")
+
+    def test_passes(self):
+        pass
+
+    def test_skips(self):
+        self.skipTest("not\\nhere")
+
+class NoFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise RuntimeError("the class is not ready")
+
+    def test_never_begins(self):
+        pass
+""", test_unreadable="import no_such_module\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Ran 7 of 7 tests", result.stdout)
+        self.assertIn("5 failed, 1 skipped", result.stdout)
+        # The names of those that failed come last, before the count.
+        self.assertEqual(sorted(result.stdout.splitlines()[-6:-1]), [
+            "FAILED: test_sample.NoFixture.test_never_begins",
+            "FAILED: test_sample.Sample.test_dies",
+            "FAILED: test_sample.Sample.test_fails",
+            "FAILED: test_sample.Sample.test_fails_in_part",
+            "FAILED: unittest.loader._FailedTest.test_unreadable"])
+        for said in ("ended with signal 9", "said by a program", "the reason", "only this part",
+                     "the class is not ready", "no_such_module", "test_sample.Sample.test_passes ... ok"):
+            self.assertIn(said, result.stdout)
+        self.assertEqual(len(self.lines("found")), 7)
+        self.assertEqual(sorted(self.lines("found")), sorted(self.lines("ended")))
+        self.assertEqual(self.lines("omissions"), ["Omitted test_sample.Sample.test_skips (not here)"])
+
+    def test_tests_run_at_the_same_time_and_share_no_process_or_directory(self):
+        # Each waits for the other to have begun.
+        source = """import os
+from pathlib import Path
+import time
+import unittest
+
+BEGUN = Path(__file__).parent
+changed = []
+
+class Sample(unittest.TestCase):
+    def meet(self, own, other):
+        self.assertEqual(changed, [])
+        changed.append(own)
+        self.assertEqual(os.getcwd(), "/")
+        (BEGUN / own).touch()
+        deadline = time.monotonic() + 30
+        while not (BEGUN / other).exists():
+            self.assertLess(time.monotonic(), deadline, "the other test did not begin")
+            time.sleep(0.01)
+
+    def test_one(self):
+        self.meet("one", "two")
+
+    def test_two(self):
+        self.meet("two", "one")
+"""
+        result = self.run_suite("--jobs", "2", test_sample=source)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Ran 2 of 2 tests", result.stdout)
+
+    def test_a_suite_with_no_tests_does_not_pass(self):
+        result = self.run_suite()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Ran 0 of 0 tests", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

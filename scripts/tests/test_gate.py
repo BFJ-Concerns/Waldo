@@ -345,6 +345,7 @@ exit "$PYTHON_STATUS"
                 suite = fixture_root / "scripts/tests"
                 suite.mkdir(parents=True)
                 gate = Path(shutil.copy2(gate, suite.parent / "gate"))
+                shutil.copy2(REPO / "scripts/run-python-tests.py", suite.parent)
                 (suite / "test_sample.py").write_text(python_fixture)
                 environment["WALDO_GATE_PYTHON"] = sys.executable
             return subprocess.run(
@@ -387,7 +388,48 @@ exit "$PYTHON_STATUS"
             summary,
         )
 
-    def test_python_skip_reaches_summary_before_the_suite_finishes(self):
+    def test_a_python_suite_cut_short_names_what_it_skipped_and_did_not_finish(self):
+        result = self.run_gate(
+            "--all",
+            start_session=True,
+            python_fixture="""import os
+from pathlib import Path
+import signal
+import time
+import unittest
+
+SUITE = os.getpid()  # Each test runs in a process this one starts.
+
+class Sample(unittest.TestCase):
+    @unittest.skip("fixture unavailable")
+    def test_a_skipped(self):
+        pass
+
+    def test_b_ends_the_suite(self):
+        omissions = Path(os.environ["TMPDIR"], "test-omissions")
+        deadline = time.monotonic() + 30
+        while "test_a_skipped" not in omissions.read_text() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(SUITE, signal.SIGKILL)
+
+    def test_c_unfinished(self):
+        while os.getppid() == SUITE:
+            time.sleep(0.01)
+""",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("Test omissions:"), 1)
+        summary = result.stdout.split("Test omissions:")[1]
+        self.assertIn("Omitted test_sample.Sample.test_a_skipped (fixture unavailable)", summary)
+        for name in ("test_b_ends_the_suite", "test_c_unfinished"):
+            self.assertIn(
+                f"Omitted test_sample.Sample.{name} (not finished: the Python suite ended first)",
+                summary,
+            )
+        self.assertNotIn("(not run: the disposable", summary)
+        self.assertIn("Omitted accessibility_backend_connects_to_the_live_session_bus", summary)
+
+    def test_a_python_test_that_ends_its_process_fails_and_the_rest_still_run(self):
         result = self.run_gate(
             "--all",
             start_session=True,
@@ -395,27 +437,19 @@ exit "$PYTHON_STATUS"
 import unittest
 
 class Sample(unittest.TestCase):
-    @unittest.skip("fixture unavailable")
-    def test_a_skipped(self):
-        pass
+    def test_a_ends_its_process(self):
+        os._exit(3)
 
-    def test_b_interrupted(self):
-        os._exit(1)
-
-    def test_c_after(self):
+    def test_b_after(self):
         pass
 """,
         )
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout.count("Test omissions:"), 1)
-        summary = result.stdout.split("Test omissions:")[1]
-        self.assertIn("Omitted test_sample.Sample.test_a_skipped (fixture unavailable)", summary)
-        self.assertIn(
-            "Omitted test_sample.Sample.test_c_after (not run: the Python suite did not reach it)",
-            summary,
-        )
-        self.assertNotIn("(not run: the disposable", summary)
-        self.assertIn("Omitted accessibility_backend_connects_to_the_live_session_bus", summary)
+        self.assertIn("Gate failed at: Python launcher tests", result.stderr)
+        self.assertIn("its process ended with exit status 3", result.stdout)
+        self.assertIn("test_sample.Sample.test_b_after ... ok", result.stdout)
+        self.assertIn("Ran 2 of 2 tests", result.stdout)
+        self.assertNotIn("test_sample", result.stdout.split("Test omissions:")[1])
 
 
 if __name__ == "__main__":

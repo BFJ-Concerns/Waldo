@@ -42,7 +42,8 @@ twenty minutes.
 
 The final test summary names each test left out and why: a missing
 prerequisite, a Python skip, or a stage, a failed check or an interruption
-that ended the run before it. The workspace suite and the Python suite are
+that ended the run before it, and each Python test that had not finished where
+the Python suite was cut short. The workspace suite and the Python suite are
 each named as a whole where they never started, and so is the rest of the
 workspace suite where it ran out of time. The summary includes what the
 disposable session left out. The live clipboard tests are opt-in and are
@@ -61,8 +62,13 @@ fit Linux's Unix socket limit. The gate uses `TMPDIR` as the parent when
 it is absolute and at most 22 bytes, and uses `/tmp` otherwise.
 
 The Python suite runs with `python3`, or the interpreter
-`WALDO_GATE_PYTHON` names, and names each skipped fixture window test and
-its missing prerequisite. Set `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
+`WALDO_GATE_PYTHON` names. `scripts/run-python-tests.py` runs it by itself:
+one test for each processor at a time, 12 at most, or as many as `--jobs`
+says. Each test has a process of its own and starts in the root directory. Its
+last line counts the tests that ran, those that failed and those skipped. Each
+file under `scripts/tests` can also be run alone, from any directory. The
+gate's summary names each skipped fixture window test and its missing
+prerequisite. Set `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
 `WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS=1` to make missing fixture window or
 private desktop prerequisites fail the gate. The first covers PySide6 for
 the Qt fixture test too. The hosted gate sets both flags, so missing

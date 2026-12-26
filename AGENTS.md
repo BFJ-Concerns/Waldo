@@ -35,10 +35,13 @@ decides where the live-session tests run.
   running systemd user manager.
 
 The Python launcher suite uses the same environment as the live-session
-tests when it is available. If the disposable session fails before the
-suite can run, `--all` records the failure and tries the Python tests
-without Niri. The installer readiness test that needs Niri is then
-skipped.
+tests when it is available. `scripts/run-python-tests.py` runs its tests several
+at a time, each in a process of its own, so a test may not count on a fixed
+path, port or display, or on the directory it is started in. One that runs
+Waldo's programs gets them from `scripts/tests/built_programs.py`. If the
+disposable session fails before the suite can run, `--all` records the failure
+and tries the Python tests without Niri. The installer readiness test that
+needs Niri is then skipped.
 
 The private desktop tests use neither session: those that need a compositor
 start nested ones of their own, and the gate names each test it omits and
