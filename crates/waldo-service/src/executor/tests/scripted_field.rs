@@ -271,6 +271,41 @@ fn text_goes_into_a_field_whose_application_is_slow_to_answer() {
 }
 
 #[test]
+fn a_paste_only_another_program_has_read_stays_until_the_application_had_its_time() {
+    // A password field gives no text to show whether the paste arrived.
+    let desktop = Desktop::new(|_, _| Answer::AsUsual, |_| vec![]);
+    desktop.bus.change(|field| field.password = true);
+    desktop.clipboard().owed.store(200, Ordering::Relaxed);
+    let failure = desktop
+        .text(TextRoutePreference::ClipboardPaste, &token())
+        .unwrap_err();
+    assert_eq!(failure.error().code, ErrorCode::BackendFailure);
+    let clipboard = desktop.clipboard();
+    assert!(clipboard.restored.load(Ordering::Relaxed));
+    assert!(!clipboard.restored_early.load(Ordering::Relaxed));
+
+    // A field that shows the paste needs no more time.
+    let reads = AtomicUsize::new(0);
+    let desktop = Desktop::new(
+        move |call, field| {
+            if call == "Text.CharacterCount" && reads.fetch_add(1, Ordering::Relaxed) == 7 {
+                field.text = "beforeXY".into();
+                field.selection = (8, 8);
+            }
+            Answer::AsUsual
+        },
+        |_| vec![],
+    );
+    let clipboard = desktop.clipboard();
+    clipboard.owed.store(usize::MAX, Ordering::Relaxed);
+    desktop
+        .text(TextRoutePreference::ClipboardPaste, &token())
+        .unwrap();
+    assert!(clipboard.restored.load(Ordering::Relaxed));
+    assert!(!clipboard.restored_early.load(Ordering::Relaxed));
+}
+
+#[test]
 fn a_stop_ends_the_wait_for_the_field_to_show_its_focus() {
     let cancellation = token();
     let stop = cancellation.clone();

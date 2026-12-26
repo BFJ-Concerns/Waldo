@@ -41,6 +41,8 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 
+use crate::paste_wait::{PasteProgress, PasteWait};
+
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a consumer may leave an offer it asked for unread before its
 /// transfer is abandoned. The worker that serves the offer answers nothing
@@ -53,6 +55,8 @@ const TRANSFER_STALL_LIMIT: Duration = Duration::from_secs(1);
 const DISMISSAL_POLL: Duration = Duration::from_millis(20);
 /// How often a wait that a Stop also ends looks for the Stop.
 const STOP_POLL: Duration = Duration::from_millis(50);
+/// How often a wait for the application pasted into looks for its read.
+const PASTE_POLL: Duration = Duration::from_millis(10);
 const MAX_ROUNDTRIP_EVENTS: usize = 65_536;
 
 /// A named seat on one desktop's compositor: where every clipboard
@@ -670,7 +674,7 @@ pub(crate) fn publish(
     seat: &Seat,
     representations: Vec<(String, Vec<u8>)>,
 ) -> Result<Publication, ProtocolError> {
-    publish_offer(seat, representations, false, None, |_| Ok(true))?
+    publish_offer(seat, representations, None, None, |_| Ok(true))?
         .ok_or_else(|| ProtocolError::internal("unguarded clipboard publication was skipped"))
 }
 
@@ -713,7 +717,7 @@ pub(crate) fn restore_if_owned(
         publish_offer(
             seat,
             representations.to_vec(),
-            false,
+            None,
             cancellation,
             before_claim,
         )
@@ -722,9 +726,12 @@ pub(crate) fn restore_if_owned(
 }
 
 /// Serves every reader while the paste holds its publication handle.
+/// `application` is the process whose reads are those of the application
+/// pasted into, where one is known.
 pub(crate) fn publish_temporary(
     seat: &Seat,
     representations: Representations,
+    application: Option<u32>,
     mut selection: PasteSelection,
     cancellation: &ExecutionToken,
 ) -> Result<Publication, (ProtocolError, bool)> {
@@ -734,7 +741,7 @@ pub(crate) fn publish_temporary(
     publish_offer(
         seat,
         representations,
-        true,
+        Some(PasteWait::new(application)),
         Some(cancellation),
         move |deadline| {
             selection.confirm(deadline, &claim_cancellation)?;
@@ -753,13 +760,15 @@ pub(crate) fn publish_temporary(
 fn publish_offer(
     seat: &Seat,
     representations: Representations,
-    temporary: bool,
+    paste: Option<PasteWait>,
     cancellation: Option<&ExecutionToken>,
     before_claim: impl FnOnce(Instant) -> Result<bool, ProtocolError> + Send + 'static,
 ) -> Result<Option<Publication>, ProtocolError> {
     let seat = seat.clone();
     let cancellation = cancellation.cloned();
     let (probe_tx, probe_rx) = channel();
+    let paste = paste.map(Arc::new);
+    let temporary = paste.is_some();
     let publication = Publication {
         failure: Arc::new(Mutex::new(None)),
         transferred: Arc::new(AtomicBool::new(false)),
@@ -768,6 +777,7 @@ fn publish_offer(
         readers_dismissed: Arc::new(AtomicBool::new(false)),
         scope: temporary.then(Arc::default),
         probe: temporary.then_some(probe_tx),
+        paste: paste.clone(),
     };
     let scope = publication.scope.as_ref().map(Arc::downgrade);
     let prepare_scope = scope.clone();
@@ -788,6 +798,7 @@ fn publish_offer(
                 OfferState {
                     publication: representations,
                     transferred: Some(transferred),
+                    paste,
                     selection_lost: Some(selection_lost),
                     readers_dismissed,
                     #[cfg(test)]
@@ -905,6 +916,8 @@ pub(crate) struct Publication {
     worker_ended: Arc<AtomicBool>,
     /// Set once the worker is to wait for no consumer any longer.
     readers_dismissed: Arc<AtomicBool>,
+    /// What a temporary offer's paste still owes its application.
+    paste: Option<Arc<PasteWait>>,
 }
 
 struct OwnershipProbe {
@@ -914,9 +927,34 @@ struct OwnershipProbe {
 }
 
 impl Publication {
-    /// Whether the offer has completed a transfer to any consumer.
-    pub(crate) fn transferred(&self) -> bool {
-        self.transferred.load(Ordering::Acquire)
+    pub(crate) fn paste_progress(&self) -> PasteProgress {
+        PasteProgress {
+            read: self.transferred.load(Ordering::Acquire),
+            over: !self.is_serving() || self.paste.as_ref().is_none_or(|paste| paste.is_over()),
+        }
+    }
+
+    /// Starts the time the application has to ask for the paste.
+    pub(crate) fn start_paste(&self) {
+        if let Some(paste) = &self.paste {
+            paste.start();
+        }
+    }
+
+    /// Records that the application is known to have the text.
+    pub(crate) fn finish_paste(&self) {
+        if let Some(paste) = &self.paste {
+            paste.record_taken();
+        }
+    }
+
+    /// Waits until the paste owes its application nothing more, or for a
+    /// Stop where `cancellation` is given.
+    pub(crate) fn wait_for_application(&self, cancellation: Option<&ExecutionToken>) {
+        while !self.paste_progress().over && !cancellation.is_some_and(ExecutionToken::is_cancelled)
+        {
+            thread::sleep(PASTE_POLL);
+        }
     }
 
     pub(crate) fn failure(&self) -> Option<ProtocolError> {
@@ -1058,6 +1096,7 @@ impl Publication {
             probe: None,
             worker_ended: Arc::new(AtomicBool::new(true)),
             readers_dismissed: Arc::default(),
+            paste: None,
         }
     }
 
@@ -1071,6 +1110,7 @@ impl Publication {
             probe: None,
             worker_ended: Arc::new(AtomicBool::new(true)),
             readers_dismissed: Arc::default(),
+            paste: None,
         }
     }
 }
@@ -1365,8 +1405,18 @@ impl OfferState {
 
     /// Serves one consumer's request for a type Waldo publishes.
     fn serve_transfer(&mut self, mime_type: &str, fd: OwnedFd) {
+        // Asked first, as the consumer closes its end once it has the text.
+        let pasted = self
+            .paste
+            .clone()
+            .filter(|paste| paste.is_for_application(&fd));
         match serve_publication(&self.publication, mime_type, fd, &self.readers_dismissed) {
-            Ok(Transfer::Completed) => self.record_completed_transfer(),
+            Ok(Transfer::Completed) => {
+                self.record_completed_transfer();
+                if let Some(paste) = pasted {
+                    paste.record_taken();
+                }
+            }
             Ok(Transfer::Abandoned) => {}
             Err(error) => self.publication_failure = Some(error),
         }
@@ -1442,6 +1492,7 @@ struct OfferState {
     readers_dismissed: Arc<AtomicBool>,
     publication_failure: Option<ProtocolError>,
     transferred: Option<Arc<AtomicBool>>,
+    paste: Option<Arc<PasteWait>>,
     device_finished: bool,
 }
 
@@ -2059,6 +2110,7 @@ mod tests {
             probe: Some(probe),
             worker_ended: Arc::default(),
             readers_dismissed: Arc::default(),
+            paste: None,
         };
         thread::scope(|scope| {
             let (finished, result) = super::sync_channel(1);
@@ -2441,7 +2493,7 @@ mod tests {
         let cancellation = &waldo_controller::test_batch::token();
         let mut paste = executor.snapshot_for_paste(cancellation).unwrap();
         executor
-            .offer_paste_text(&"a".repeat(2 * 1024 * 1024), &mut paste, cancellation)
+            .offer_paste_text(&"a".repeat(2 * 1024 * 1024), None, &mut paste, cancellation)
             .unwrap();
 
         let (client, _device) = super::open_device(

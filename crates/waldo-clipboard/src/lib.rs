@@ -5,6 +5,7 @@
 //! [`DesktopEndpoints`] name and no other, so a clipboard built for a
 //! private desktop never reads or replaces the operator's.
 
+mod paste_wait;
 mod stable_offer;
 
 use std::{collections::HashSet, sync::Mutex};
@@ -17,6 +18,8 @@ use waldo_protocol::{
     Action, ActionOutput, ActionRoute, ClipboardPreservationId, ConnectionId, DrivingSessionId,
     ErrorCode, ProtocolError, TextRoutePreference,
 };
+
+pub use paste_wait::PasteProgress;
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
@@ -218,10 +221,13 @@ impl ClipboardExecutor {
     }
 
     /// Offers temporary text until restoration, after checking the original
-    /// selection is still current.
+    /// selection is still current. `application` is the process that alone
+    /// reads the clipboard for the window pasted into, where one is known. No
+    /// other program's read then counts as the paste being taken.
     pub fn offer_paste_text(
         &self,
         text: &str,
+        application: Option<u32>,
         snapshot: &mut PasteSnapshot,
         cancellation: &ExecutionToken,
     ) -> Result<(), ActionExecutionFailure> {
@@ -239,8 +245,13 @@ impl ClipboardExecutor {
                 "the paste snapshot was already used",
             ))
         })?;
-        let result =
-            stable_offer::publish_temporary(&self.seat, representations, selection, cancellation);
+        let result = stable_offer::publish_temporary(
+            &self.seat,
+            representations,
+            application,
+            selection,
+            cancellation,
+        );
         self.record_paste_publication(snapshot, result)
     }
 
@@ -274,13 +285,36 @@ impl ClipboardExecutor {
         snapshot.owner()?.confirm_temporary(cancellation)
     }
 
-    /// Checks for a loss the publication worker has observed since confirmation.
-    pub fn check_paste_offer(&self, snapshot: &PasteSnapshot) -> Result<(), ProtocolError> {
-        snapshot.owner()?.check_temporary()
+    /// The last step before the paste chord: checks for a loss the publication
+    /// worker has observed since confirmation, and starts the time that the
+    /// application has to ask for the text. From here on the earlier clipboard
+    /// is put back only once it has taken the text or that time is up.
+    pub fn expect_paste(&self, snapshot: &PasteSnapshot) -> Result<(), ProtocolError> {
+        let owner = snapshot.owner()?;
+        owner.check_temporary()?;
+        owner.start_paste();
+        Ok(())
     }
 
-    /// Restores only while the paste still owns the clipboard. Stop leaves
-    /// the snapshot for lease cleanup if restoration cannot finish here.
+    /// Starts the application's time afresh now that the chord has gone out,
+    /// which a slow compositor can hold up.
+    pub fn paste_sent(&self, snapshot: &PasteSnapshot) {
+        if let Ok(owner) = snapshot.owner() {
+            owner.start_paste();
+        }
+    }
+
+    /// Records that the text was seen in the application, which then has no
+    /// more need of the offer.
+    pub fn paste_arrived(&self, snapshot: &PasteSnapshot) {
+        if let Ok(owner) = snapshot.owner() {
+            owner.finish_paste();
+        }
+    }
+
+    /// Restores only while the paste still owns the clipboard, and once it
+    /// owes the application nothing more. Stop leaves the snapshot for lease
+    /// cleanup if restoration cannot finish here.
     pub fn restore_paste(
         &self,
         snapshot: PasteSnapshot,
@@ -294,6 +328,9 @@ impl ClipboardExecutor {
         let Some(owner) = snapshot.publication else {
             return Ok(());
         };
+        if let Ok(owner) = &owner {
+            owner.wait_for_application(Some(cancellation));
+        }
         let mut state = self.preservation.lock().map_err(|_| {
             ProtocolError::internal("clipboard preservation state lock is poisoned")
         })?;
@@ -387,8 +424,8 @@ impl ClipboardExecutor {
         Err(error)
     }
 
-    /// Whether any consumer has received the temporary text.
-    pub fn temporary_paste_transferred(&self) -> Result<bool, ProtocolError> {
+    /// How far the paste whose text is on offer has come.
+    pub fn paste_progress(&self) -> Result<PasteProgress, ProtocolError> {
         let state = self.preservation.lock().map_err(|_| {
             ProtocolError::internal("clipboard preservation state lock is poisoned")
         })?;
@@ -401,7 +438,7 @@ impl ClipboardExecutor {
                 format!("serve temporary paste text: {}", error.message),
                 error.retryable,
             )),
-            None => Ok(publication.transferred()),
+            None => Ok(publication.paste_progress()),
         }
     }
 
@@ -648,6 +685,19 @@ impl ClipboardExecutor {
         }
     }
 
+    /// Waits out what a paste that a Stop interrupted still owes its
+    /// application, which can come to the chord after the Stop. Nothing is
+    /// locked meanwhile, so the clipboard's state can still be asked for.
+    fn wait_for_pending_paste(&self) {
+        let owner = self.preservation.lock().ok().and_then(|state| {
+            let pending = state.pending_paste_restore.as_ref()?;
+            pending.owner.as_ref().ok().cloned()
+        });
+        if let Some(owner) = owner {
+            owner.wait_for_application(None);
+        }
+    }
+
     /// Retries snapshot restoration. A pending paste without confirmed
     /// ownership gives up its saved contents at this boundary.
     fn cleanup_with(
@@ -656,6 +706,7 @@ impl ClipboardExecutor {
             &ClipboardSnapshot,
         ) -> Result<Option<stable_offer::Publication>, ProtocolError>,
     ) -> Result<(), CleanupFailure> {
+        self.wait_for_pending_paste();
         let mut state = self.preservation.lock().map_err(|_| {
             CleanupFailure::Unconfirmed(ProtocolError::internal(
                 "clipboard preservation state lock is poisoned",
@@ -1386,7 +1437,7 @@ mod tests {
         let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
         LOSE_SELECTION_ACKNOWLEDGEMENT.set(true);
         let failure = executor
-            .offer_paste_text("temporary", &mut snapshot, cancellation)
+            .offer_paste_text("temporary", None, &mut snapshot, cancellation)
             .unwrap_err();
         assert!(matches!(
             failure,
@@ -1414,7 +1465,7 @@ mod tests {
             }
             let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
             executor
-                .offer_paste_text("temporary", &mut snapshot, cancellation)
+                .offer_paste_text("temporary", None, &mut snapshot, cancellation)
                 .unwrap();
             LOSE_SELECTION_ACKNOWLEDGEMENT.set(true);
             let failure = executor.restore_paste(snapshot, cancellation).unwrap_err();
@@ -1464,7 +1515,7 @@ mod tests {
             }
             let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
             executor
-                .offer_paste_text("temporary", &mut snapshot, cancellation)
+                .offer_paste_text("temporary", None, &mut snapshot, cancellation)
                 .unwrap();
             executor
                 .confirm_paste_offer(&snapshot, cancellation)
@@ -1590,7 +1641,7 @@ mod tests {
         let cancellation = &test_batch::token();
         let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
         executor
-            .offer_paste_text("temporary", &mut snapshot, cancellation)
+            .offer_paste_text("temporary", None, &mut snapshot, cancellation)
             .unwrap();
         let publication = snapshot.publication.as_ref().unwrap().as_ref().unwrap();
         assert!(!publication.ownership_unrecoverable());
@@ -1726,7 +1777,7 @@ mod tests {
             let mut snapshot = executor.snapshot_for_paste(cancellation).unwrap();
             binds_wlr("the paste's offer", &mut || {
                 executor
-                    .offer_paste_text("temporary", &mut snapshot, cancellation)
+                    .offer_paste_text("temporary", None, &mut snapshot, cancellation)
                     .unwrap();
             });
             assert_eq!(read_clipboard(&executor, plain, cancellation), b"temporary");
@@ -1757,7 +1808,7 @@ mod tests {
         let text = "x".repeat(super::MAX_CLIPBOARD_BYTES / super::TEXT_MIME_TYPES.len() + 1);
         let token = test_batch::token();
         let failure = executor
-            .offer_paste_text(&text, &mut snapshot, &token)
+            .offer_paste_text(&text, None, &mut snapshot, &token)
             .unwrap_err();
         let ActionExecutionFailure::NotExecuted { error } = failure else {
             panic!("an oversized paste is refused before it acts: {failure:?}");
