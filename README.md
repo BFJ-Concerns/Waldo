@@ -123,6 +123,16 @@ waldo screenshot DESKTOP_ID picture.png
 waldo end-desktop DESKTOP_ID
 ```
 
+`waldo screenshot` can save a picture of your own screen too. `waldo desktops`
+does not list your desktop, so ask for its identifier with a query:
+
+```sh
+waldo screenshot "$(waldo --desktop live query | jq -r .result.desktop_id)" picture.png
+```
+
+With several screens it takes the one that has the focus, and `--output` names
+another.
+
 The `waldo` command is in `~/.cargo/bin` by default.
 [Using Waldo](docs/usage.md) is the full reference for it and for the agent's
 tools.
@@ -173,6 +183,10 @@ Waldo is still acting, stop it from a terminal:
 
   That ends every private desktop too. Waldo starts again with your next
   graphical session, or with `systemctl --user start waldod`.
+
+Interrupting an agent does not take back a yes you gave it.
+[Giving an agent permission](docs/permission.md#see-or-take-back-what-you-allowed)
+says what does.
 
 Once an agent has been idle for 30 seconds, Waldo lets go of any key or button
 it was still holding. `WALDO_LEASE_IDLE_TIMEOUT_SECONDS` changes how long that

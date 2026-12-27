@@ -21,8 +21,14 @@ asked and what each answer does.
   [Accessibility limitations](#accessibility-limitations) and
   [Browsers and other applications that wait to be asked](#browsers-and-other-applications-that-wait-to-be-asked):
   working with elements, and why some are missing
+- [An application that has stopped answering](#an-application-that-has-stopped-answering):
+  what still works, and what the results say
+- [Clipboard reads](#clipboard-reads): which types can be read, and why a read
+  fails
 - [Text entry](#text-entry): how text goes in, by typing, pasting or
   accessibility, and why it is refused
+- [Schema majors](#schema-majors): what to change in a request document saved
+  under an earlier version
 - [Scope and limits](#scope-and-limits): what Waldo works on and what it does not
 
 ## Terms
@@ -67,9 +73,7 @@ where it can, a clipboard it had saved.
 | `observe` | `source`, `include_accessibility`, optional `accessibility_window`, `continue_from` and `desktop` | An observation identifier, coordinates, an image and any available accessibility state; where requested accessibility state is missing or partial, `accessibility_limitation` says what and why (see [Accessibility limitations](#accessibility-limitations)) |
 | `act` | `observation_id`, ordered [`actions`](#actions), optional [`verification`](#verification) predicates | A receipt for each action, the application outcome and, when available, a resulting observation |
 | `stop` | Empty object | Cancels the client's batch, withdraws each `act` sent before it that has not begun, answered `cancelled`, and releases its driving lease and any held input on every desktop it drives, and touches no desktop the client does not drive; `released_sessions` lists each driving session it ended with its `desktop_id`, and `cleanup_limitation` says what cleanup could not restore, such as a preserved clipboard |
-
-A fifth tool, `permission`, takes optional `said`, `taken_back`, `told_to_stop`
-and `needed` and returns what stands for both ([Permission](#permission)).
+| `permission` | Optional `said`, `taken_back`, `told_to_stop` and `needed` | Whether a yes stands for the live desktop and for the person's accounts and, where the call wanted one, what came of asking ([Permission](#permission)) |
 
 A tool result carries `isError` when the controller or the MCP server refuses
 the request, an `act` ends with a `stop_reason` other than `completed`, a `stop`
@@ -239,8 +243,9 @@ cursor in an empty cell. An underline, or a block over a character, counts as a
 change. Where two frames differ in nothing but one cell, Waldo watches it for up
 to a second, and `frame_changed` does not hold if it turns back. If it does turn
 back but the earlier frame shows no cursor in that cell, as when a space has just
-been typed, Waldo cannot tell whether the cursor has moved there. `frame_state`
-is then `changing`, and the outcome `inconclusive`.
+been typed, Waldo cannot tell whether the cursor has moved there. The outcome is
+then `inconclusive`, and `frame_state` is `changing` unless Act compared no
+frames.
 
 A Stop or a cancellation that comes before verification begins skips it. One
 that arrives while the predicates are being checked gives a result whose
@@ -354,19 +359,17 @@ whatever gave it:
 | Cancelled | The request is refused. The next one puts the question again |
 
 Under MCP 2026-07-28 the question comes as an `input_required` result, and the
-client makes the call again with the answer and the result's `requestState`.
-Without that value the call counts as a new one, and the question is put
-again. A value serves once. An `act` that brings one already used, or one the
-server does not hold, as after a restart, is answered `cancelled`, not
-retryable, and none of the actions in that copy runs. An earlier copy of the
-same `act` may have run. A `query`, `observe` or `permission` call that brings
-such a value is served as a new call. The answer that came with it is ignored,
-and so is any `taken_back` or `told_to_stop` that a `permission` call reports. A yes it reports is
-not recorded again: where that yes no longer stands, the person is asked, unless
-they have taken it back since this process started. They are asked too where a
-`query` or `observe`, or what `needed` lists, still lacks a yes. Under the
-earlier revisions the server sends an `elicitation/create` request while the
-call waits.
+client makes the call again with the answer and the result's `requestState`. A
+value serves once, and what follows depends on the one the call brings:
+
+| `requestState` | `act` | `query` or `observe` | `permission` |
+| --- | --- | --- | --- |
+| The result's own, not used yet | The answer is recorded. After a yes the `act` runs, unless a `stop` has withdrawn it, as below | The answer is recorded. After a yes the call is served | The answer is recorded, and the result says what stands. What the call itself reports was recorded the first time and is not again |
+| None | A new call. The person is asked where no yes stands | The same | The same, and what it reports is recorded |
+| One already used, or one the server does not hold, as after a restart | Answered `cancelled`, not retryable. None of the actions in this copy runs, but an earlier copy may have run | Served as a new call. The answer that came with it is ignored, and the person is asked where no yes stands | The same, and any `taken_back` or `told_to_stop` it reports is ignored. A yes it reports is not recorded again. Where that yes no longer stands the person is asked, unless they have taken it back or told the agent to stop since this process started |
+
+Under the earlier revisions the server sends an `elicitation/create` request
+while the call waits.
 
 Under all of them an answer is kept as soon as it arrives. The exception is an
 answer to a question that has been withdrawn. A `stop` sent while the person is
@@ -456,13 +459,13 @@ stands, for this agent as for every other, and so does a no.
 
 In one call these two are dealt with first, then `said`, then `needed`.
 
-Both also hold for calls sent before them that still wait, as behind another
-question. They do not have the person asked for what was ended so: a request
-for the live desktop is refused, and a `permission` call answers `declined`.
-Only a yes given after it lets them go on, such as the person's answer to a
-question that was already on their screen, or one for good that a stop left
-standing. A request sent after it has the
-person asked as usual.
+`taken_back` and `told_to_stop` also reach calls sent before them that are still
+waiting for the same permission, as behind another question. No new question is
+put for such a call: a request for the live desktop is refused, and a
+`permission` call answers `declined`. It goes ahead only where the person gives a
+yes afterwards, as by answering a question that was already on their screen, or
+where a stop left a yes for good standing. A request sent later has the person
+asked as usual.
 
 `needed` lists what the agent's task needs, `live_desktop`, `accounts` or both.
 Where no yes stands for some of it, the person is asked, in one question:
@@ -795,9 +798,11 @@ executed.
 ### Errors
 
 An error has a `code`, a `message` that gives the cause, and `retryable`, which
-says that another try may succeed. Go by the message as well: some requests that
-have to be changed first are marked retryable, such as a click outside the cited
-picture, and `lease_held` is not while a batch of the caller's own is running.
+says that another try may succeed. Go by the message as well. Some errors marked
+retryable need the request changed first, such as a click outside the cited
+picture. And `lease_held` is marked not retryable while a batch of the caller's
+own is running: send the new `act` once that batch has ended.
+
 Where an error stands says what ran:
 
 - An error with no receipts means the whole request was refused and nothing
@@ -1219,20 +1224,30 @@ Some input can leave everything as it was. Text may follow three kinds of it
 with nothing shown: at once where the field is empty, and after half a second
 where it holds text or gives Waldo none to read.
 
-The first is a click in the field that already has the focus. This holds only
-for the primary button with no key held in the same batch, and only for a
-single click where the field holds text. The application must also give the
-field's text to read, and Waldo must be able to tell that the field is under the
-click, for which it has to know where the window is. Niri says that of a
-floating window, and a tiled window as large as its output leaves no doubt. Any
-other tiled window Waldo looks for in a picture of the output, by what surrounds
-it: a focus ring, a border or a gap, of one plain colour on every side, past any
-thin outline the application draws round its own window. It does not find a window that has a wallpaper or most gradients straight round it, that
-touches another of the same colour, or that lies partly outside the output. Nor
-does it find one that reaches the edge of the output and shows only one of its
-sides, as a window of full height in a layout without gaps, since a line inside
-another window can look the same. Any other click with nothing to show has the
-text after it refused, as it may open a menu or another window.
+The first is a click in the field that already has the focus, where all of this
+holds:
+
+- It is a click of the primary button, with no key held in the same batch.
+- It is a single click, or the field is empty.
+- The application gives the field's text to read.
+- Waldo can tell that the field is under the click, for which it has to know where
+  the window is.
+
+Waldo knows where a floating window is, and a tiled window as large as its
+output. Any other tiled window it looks for in a picture of the output, by the
+focus ring, border or gap round it, which has to be of one plain colour. It does
+not find a window that:
+
+- has a wallpaper or most gradients straight round it;
+- touches another of the same colour;
+- lies partly outside the output; or
+- reaches the edge of the output and shows only one of its sides, as a window of
+  full height does in a layout without gaps.
+
+Any other click with nothing to show has the text after it refused, as it may
+open a menu or another window. Where you can't count on all of this, send the
+click in one batch, look at the picture it returns, and send the text as the
+first action of the next.
 
 A click in the field that has the focus also lets text follow where the input
 before the click showed nothing, as a drag across an empty part of a window
@@ -1319,6 +1334,10 @@ for such an application:
 - Before text goes into a field, Waldo asks whether the field still has the
   focus. It waits up to ten seconds for all of the answer, and up to two for
   each question. Where one goes unanswered, no text is entered.
+- The search for the field that has the focus comes before that, and ends after
+  about a second. Where it has not found the field by then, `automatic` types the
+  text, or pastes it where it holds a line break or a tab, and checks only that
+  the window still has the focus.
 - Where Waldo waits for a window to show something, as the focus moving or the
   text arriving, an application that is slow to answer has up to ten seconds
   more than one that answers promptly.
@@ -1335,34 +1354,44 @@ has the same limits. The text itself is offered as up to five types, which
 together may not pass 16 MiB, so the longest paste is between 3 and 4 MiB of
 text.
 
-The route offers the text until the paste is seen in the field, or for five
-seconds from the paste chord. An application that asks for the text after the
-earlier clipboard is back is given that instead, so it has those five seconds to
-ask. That some program has read the text ends nothing: a clipboard history reads
-each new clipboard at once, and an application can keep one of its own.
+The route offers the text until the paste is seen in the field, and otherwise
+for at least five seconds from the paste chord. An application that asks for the
+text after the earlier clipboard is back is given that instead, so it has those
+five seconds to ask. That some program has read the text does not end the offer:
+a clipboard history reads each new clipboard at once, and an application can keep
+one of its own.
 
-The action itself often ends sooner:
+When the action ends, and how long the text stays on the clipboard, depend on the
+field:
 
-- Where the field can be read, it ends as soon as the text shows. Where the text
-  does not show, a short field has about a second for it once the five are up,
-  and longer where the application is [slow to answer](#slow-applications).
-- Where the field can't be read, as in a terminal or a password field, it ends
-  about a second after the first program has read the text. The text then stays
-  on the clipboard for the rest of the five seconds, while the agent goes on.
-  `Ctrl+V` pressed in that time, by the agent or by you, pastes it again.
+- Where the field can be read, the action ends as soon as the text shows, and the
+  offer with it. Where the text does not show by the time the five seconds are up,
+  and no program has read it, both end then. If one has, Waldo goes on looking,
+  and the text stays on the clipboard until it gives up. That is about a second
+  more for a short field, and longer for a long one or where the application is
+  [slow to answer](#slow-applications).
+- Where the field can't be read, as in a terminal or a password field, the action
+  ends about a second after the first program has read the text, or once the five
+  seconds are up where none has. After an earlier end the text stays on the
+  clipboard for the rest of the five seconds, while the agent goes on.
+
+`Ctrl+V` pressed while the text is on the clipboard, by the agent or by you,
+pastes it again.
 
 Whatever uses the clipboard next waits until the earlier contents are back:
 another paste, and each `clipboard_read`, `clipboard_write`,
 `clipboard_write_offer`, `clipboard_preserve`, `clipboard_restore` and
 `clipboard_keep`. So does the end of the driving lease, and a Stop is answered
-after that. Held keys and buttons are released first.
+after that. Keys and buttons held on the paste's desktop are released first. A Stop
+that ends leases on several desktops ends them one after another, so what is held
+on a later one is released only once an earlier one has finished.
 
 Waldo stops writing to a reader that has taken nothing for a second, as it does
 for every clipboard offer it serves, so a reader that stalls can end up with
 only part of the text. As the lease ends, once the five seconds are up, Waldo
 waits for no reader at all: one still reading keeps what it has so far.
 
-When that time is over, whether or not the paste failed, Waldo puts back what the clipboard held
+Once the offer is over, whether or not the paste failed, Waldo puts back what the clipboard held
 before, while the clipboard still holds the paste's own offer; a program that
 took the clipboard in the meantime keeps it, and the receipt does not change
 for that. That holds for the paste's own restoration. Where the lease also
@@ -1382,21 +1411,24 @@ manager kept a copy.
 
 Waldo reports the paste indeterminate when it cannot read the expected value
 back from the focused field, or when restoring the clipboard fails before the
-action ends. A later failure is reported as the lease ends. After a
-restoration that failed, clipboard writes, `clipboard_preserve`,
-`clipboard_keep` and pastes are refused, and what follows depends on how it
-failed:
+action ends. A later failure is reported as the lease ends. While a failed
+restoration stands, clipboard writes, `clipboard_preserve`, `clipboard_keep` and
+pastes are refused, and what follows depends on how it failed:
 
-- If restoration fails before writing, Waldo retries at lease end when
-  it can still check ownership. Stop also defers restoration to lease end.
+- If restoration fails before writing, Waldo retries at the next paste or
+  clipboard action, which goes ahead where that succeeds, and again at lease end,
+  when it can still check ownership. Stop also defers restoration to lease end.
   The clipboard's `limitation` in Query explains why writes are blocked.
-- If restoration begins writing and fails, or the attempt at lease end
-  fails, Waldo gives up. It tries to withdraw only its own offer by
-  disconnecting the source, and discards the saved contents and any
-  `clipboard_preserve` guard, whose snapshot is then not put back. It
-  gives no confirmation of what the clipboard now holds. A failed
-  withdrawal can leave the pasted text on offer. The next lease can write
-  again.
+- If restoration begins writing and fails, Waldo does not try it again. It tries to
+  withdraw only its own offer by disconnecting the source. A `clipboard_preserve`
+  guard is kept until the lease ends, and can still be restored until then.
+  Where none has been by the end of the lease, Waldo discards the saved contents
+  and the guard, whose snapshot is then not put back.
+- If the attempt at lease end fails, Waldo withdraws and discards in the same way.
+
+After either failure Waldo gives no confirmation of what the clipboard now holds,
+and a failed withdrawal can leave the pasted text on offer. The next lease can
+write again.
 
 A `clipboard_restore` of a preservation the lease holds still runs while the
 refusals last, and lifts them where it succeeds.
