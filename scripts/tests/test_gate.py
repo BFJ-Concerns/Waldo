@@ -36,9 +36,10 @@ LIVE = tests_run_by("test_live_session")
 
 class GateRunner(unittest.TestCase):
     def run_gate(self, ignored, *args, workspace_status=0, fails="", hangs="",
-                 commands=None, path=None, **variables):
+                 leaves_out="", commands=None, path=None, **variables):
         """Run the gate with a cargo whose command holding `fails` fails, and
-        interrupt it at the one holding `hangs`. `commands` adds others by
+        interrupt it at the one holding `hangs`. The test named `leaves_out`
+        says that it did not try two browsers. `commands` adds others by
         name, each the body of a shell script. Programs of no other name are
         looked for on `path`, or on this process's own."""
         with tempfile.TemporaryDirectory() as directory:
@@ -53,7 +54,11 @@ if [[ -n "$HANGS" && " $* " == *" $HANGS "* ]]; then
 fi
 case "$1 $2" in
     'test --workspace') printf '%s' "$WORKSPACE_TESTS"; exit "$WORKSPACE_STATUS" ;;
-    test*) printf 'test %s ... ok\\n' "${@: -4:1}" ;;
+    test*)
+        if [[ "${@: -4:1}" == "$LEAVES_OUT" ]]; then
+            printf 'chromium\\tno sandbox here\\nelectron40\\tno display\\n' >>"$WALDO_TEST_LEFT_OUT"
+        fi
+        printf 'test %s ... ok\\n' "${@: -4:1}" ;;
 esac
 """)
             for name in ("systemd-analyze", "test-python", "niri"):
@@ -68,6 +73,7 @@ esac
                 "PATH": f"{programs}:{path or os.environ['PATH']}",
                 "FAILS": fails,
                 "HANGS": hangs,
+                "LEAVES_OUT": leaves_out,
                 "REACHED": str(reached),
                 "WORKSPACE_TESTS": "running 3 tests\n" + "".join(
                     f"test {name} ... ignored{reason}\n" for name, reason in ignored
@@ -252,7 +258,7 @@ class GatePrivateDesktopTests(GateRunner):
         "wl-paste": "a_clipboard_reader_that_stops_reading_holds_neither_the_paste_nor_the_stop",
     }
 
-    def run_stage(self, required, without=None):
+    def run_stage(self, required, without=None, leaves_out=""):
         with tempfile.TemporaryDirectory() as directory, \
                 socket.socket(socket.AF_UNIX) as bus:
             bus.bind(f"{directory}/bus")
@@ -263,7 +269,7 @@ class GatePrivateDesktopTests(GateRunner):
             commands = {name: body for name, body in PRIVATE_PROGRAMS.items() if name != without}
             return self.run_gate(
                 [], "--private-desktops", "--all", commands=commands, path=tools,
-                XDG_RUNTIME_DIR=directory,
+                leaves_out=leaves_out, XDG_RUNTIME_DIR=directory,
                 WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS="1" if required else "0")
 
     def test_a_strict_run_with_every_prerequisite_runs_every_test(self):
@@ -289,6 +295,16 @@ class GatePrivateDesktopTests(GateRunner):
         result, summary = self.run_stage(required=False, without="wl-paste")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_omitted(summary, self.NEEDED["wl-paste"], "wl-paste")
+
+    def test_a_browser_that_a_test_left_out_is_named_with_why(self):
+        name = "browsers_show_their_page_by_their_plain_command_with_nothing_over_it"
+        self.assertIn(name, PRIVATE)
+        result, summary = self.run_stage(required=True, leaves_out=name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            [line for line in summary.splitlines() if line.startswith("Omitted ")],
+            [f"Omitted chromium from {name} (no sandbox here)",
+             f"Omitted electron40 from {name} (no display)"])
 
     def assert_omitted(self, summary, name, program):
         reason = ("no Chromium browser on PATH" if program == "chromium"
@@ -345,6 +361,7 @@ exit "$PYTHON_STATUS"
                 suite = fixture_root / "scripts/tests"
                 suite.mkdir(parents=True)
                 gate = Path(shutil.copy2(gate, suite.parent / "gate"))
+                shutil.copy2(REPO / "scripts/run-python-tests.py", suite.parent)
                 (suite / "test_sample.py").write_text(python_fixture)
                 environment["WALDO_GATE_PYTHON"] = sys.executable
             return subprocess.run(
@@ -387,7 +404,48 @@ exit "$PYTHON_STATUS"
             summary,
         )
 
-    def test_python_skip_reaches_summary_before_the_suite_finishes(self):
+    def test_a_python_suite_cut_short_names_what_it_skipped_and_did_not_finish(self):
+        result = self.run_gate(
+            "--all",
+            start_session=True,
+            python_fixture="""import os
+from pathlib import Path
+import signal
+import time
+import unittest
+
+SUITE = os.getpid()  # Each test runs in a process this one starts.
+
+class Sample(unittest.TestCase):
+    @unittest.skip("fixture unavailable")
+    def test_a_skipped(self):
+        pass
+
+    def test_b_ends_the_suite(self):
+        omissions = Path(os.environ["TMPDIR"], "test-omissions")
+        deadline = time.monotonic() + 30
+        while "test_a_skipped" not in omissions.read_text() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(SUITE, signal.SIGKILL)
+
+    def test_c_unfinished(self):
+        while os.getppid() == SUITE:
+            time.sleep(0.01)
+""",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("Test omissions:"), 1)
+        summary = result.stdout.split("Test omissions:")[1]
+        self.assertIn("Omitted test_sample.Sample.test_a_skipped (fixture unavailable)", summary)
+        for name in ("test_b_ends_the_suite", "test_c_unfinished"):
+            self.assertIn(
+                f"Omitted test_sample.Sample.{name} (not finished: the Python suite ended first)",
+                summary,
+            )
+        self.assertNotIn("(not run: the disposable", summary)
+        self.assertIn("Omitted accessibility_backend_connects_to_the_live_session_bus", summary)
+
+    def test_a_python_test_that_ends_its_process_fails_and_the_rest_still_run(self):
         result = self.run_gate(
             "--all",
             start_session=True,
@@ -395,27 +453,19 @@ exit "$PYTHON_STATUS"
 import unittest
 
 class Sample(unittest.TestCase):
-    @unittest.skip("fixture unavailable")
-    def test_a_skipped(self):
-        pass
+    def test_a_ends_its_process(self):
+        os._exit(3)
 
-    def test_b_interrupted(self):
-        os._exit(1)
-
-    def test_c_after(self):
+    def test_b_after(self):
         pass
 """,
         )
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout.count("Test omissions:"), 1)
-        summary = result.stdout.split("Test omissions:")[1]
-        self.assertIn("Omitted test_sample.Sample.test_a_skipped (fixture unavailable)", summary)
-        self.assertIn(
-            "Omitted test_sample.Sample.test_c_after (not run: the Python suite did not reach it)",
-            summary,
-        )
-        self.assertNotIn("(not run: the disposable", summary)
-        self.assertIn("Omitted accessibility_backend_connects_to_the_live_session_bus", summary)
+        self.assertIn("Gate failed at: Python launcher tests", result.stderr)
+        self.assertIn("its process ended with exit status 3", result.stdout)
+        self.assertIn("test_sample.Sample.test_b_after ... ok", result.stdout)
+        self.assertIn("Ran 2 of 2 tests", result.stdout)
+        self.assertNotIn("test_sample", result.stdout.split("Test omissions:")[1])
 
 
 if __name__ == "__main__":

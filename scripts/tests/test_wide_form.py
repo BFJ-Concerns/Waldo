@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 import unittest
 
+# The files beside this one, however unittest was given it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_window import require_fixture_window, run_in_window
 
 FIXTURES = Path(__file__).resolve().parents[2] / "crates/waldo-verification/fixtures"

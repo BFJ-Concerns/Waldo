@@ -4,13 +4,12 @@ without installing.
 
 The installer's steps are sourced into a private environment and run one at
 a time; nothing here registers a plugin, starts the user service or runs an
-agent. The readiness cases build the real daemon and CLI with Cargo when needed.
+agent. The readiness cases build the real programs with Cargo when needed.
 Use --binaries to supply an explicit debug binary directory. The successful
 readiness case needs a live Niri session.
 """
 
 import argparse
-from functools import cache
 import json
 import os
 from pathlib import Path
@@ -18,10 +17,15 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 import zlib
+
+# The files beside this one, however unittest was given it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from built_programs import built_programs
 
 REPO = Path(__file__).resolve().parents[2]
 BINARIES = None
@@ -33,22 +37,10 @@ OBSERVE_TOOL = "mcp__plugin_waldo_waldo__observe"
 QUERY_TOOL = "mcp__plugin_waldo_waldo__query"
 
 
-@cache
 def readiness_binaries():
     if BINARIES is not None:
         return {name: BINARIES / name for name in ("waldo", "waldod")}
-    # Cargo reports the paths after resolving the workspace's target settings.
-    build = subprocess.run(
-        ["cargo", "build", "-p", "waldo-cli", "--bin", "waldo",
-         "-p", "waldo-service", "--bin", "waldod", "--message-format=json-render-diagnostics"],
-        cwd=REPO, check=True, stdout=subprocess.PIPE, text=True,
-    )
-    binaries = {}
-    for line in build.stdout.splitlines():
-        message = json.loads(line)
-        if message["reason"] == "compiler-artifact" and message["executable"]:
-            binaries[message["target"]["name"]] = Path(message["executable"])
-    return binaries
+    return built_programs()
 
 
 def init_event(plugin_source, plugin_path, server_status="connected", version="0.1.0"):
@@ -893,7 +885,10 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(agents["agy"]["version"], "fixture-agy")
         manifest = Path(agents["agy"]["plugin_manifest"]["path"])
         self.assertEqual(manifest, install_root / "home/.gemini/config/plugins/waldo/.antigravity-plugin/plugin.json")
-        self.assertIn("in Claude Code and Antigravity CLI", result.stdout)
+        self.assertIn("Waldo is installed and works in Claude Code and Antigravity CLI.\n", result.stdout)
+        # Its service has gone, so it sends nobody off to use it.
+        self.assertIn(f"This was a rehearsal in {install_root}, ", result.stdout)
+        self.assertNotIn("Ask for something", result.stdout)
         self.assertNotIn("To query this installation from a shell", result.stdout)
         # The rehearsal's linked login does not outlive it.
         self.assertFalse((install_root / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_symlink())
@@ -1038,6 +1033,10 @@ class InstallerTests(unittest.TestCase):
         result, profile, _ = self.rehearsal_entry(agents=("codex",), canonical=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"mcpServers"', result.stdout)
+        self.assertIn("Waldo is installed and works in Codex CLI.\nAsk for something to be done in an application",
+                      result.stdout)
+        self.assertIn("It asks you before it uses your own desktop.\n", result.stdout)
+        self.assertNotIn("rehearsal", result.stdout)
         self.assertIsNone(profile["installation"]["server_proof"])
         self.assertNotIn("mcp query", self.calls())
 
@@ -2249,8 +2248,9 @@ class InstallerTests(unittest.TestCase):
     def test_relative_codex_auth_source_links_to_the_validated_file(self):
         candidate = self.candidate_plugin()
         cache_home, _ = self.codex_cache(candidate)
-        # Relative to the installer invocation, not to the redirected home.
-        source = os.path.relpath(self.root / "auth.json", REPO)
+        # Relative to the directory the installer is run from, which is this
+        # process's own, and not to the redirected home.
+        source = os.path.relpath(self.root / "auth.json")
         result = self.codex_proof_steps(candidate, cache_home, source)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines()[0], "proved", result.stdout)

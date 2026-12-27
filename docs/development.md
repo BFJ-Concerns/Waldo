@@ -42,7 +42,8 @@ twenty minutes.
 
 The final test summary names each test left out and why: a missing
 prerequisite, a Python skip, or a stage, a failed check or an interruption
-that ended the run before it. The workspace suite and the Python suite are
+that ended the run before it, and each Python test that had not finished where
+the Python suite was cut short. The workspace suite and the Python suite are
 each named as a whole where they never started, and so is the rest of the
 workspace suite where it ran out of time. The summary includes what the
 disposable session left out. The live clipboard tests are opt-in and are
@@ -61,8 +62,13 @@ fit Linux's Unix socket limit. The gate uses `TMPDIR` as the parent when
 it is absolute and at most 22 bytes, and uses `/tmp` otherwise.
 
 The Python suite runs with `python3`, or the interpreter
-`WALDO_GATE_PYTHON` names, and names each skipped fixture window test and
-its missing prerequisite. Set `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
+`WALDO_GATE_PYTHON` names. `scripts/run-python-tests.py` runs it by itself:
+one test for each processor at a time, 12 at most, or as many as `--jobs`
+says. Each test has a process of its own and starts in the root directory. Its
+last line counts the tests that ran, those that failed and those skipped. Each
+file under `scripts/tests` can also be run alone, from any directory. The
+gate's summary names each skipped fixture window test and its missing
+prerequisite. Set `WALDO_GATE_REQUIRE_FIXTURE_WINDOWS=1` and
 `WALDO_GATE_REQUIRE_PRIVATE_DESKTOPS=1` to make missing fixture window or
 private desktop prerequisites fail the gate. The first covers PySide6 for
 the Qt fixture test too. The hosted gate sets both flags, so missing
@@ -119,10 +125,14 @@ manager. Some need more besides:
 | The stalled clipboard reader in `nested_service` | What the GTK fixture tests do, and `wl-paste`, from the `wl-clipboard` package |
 | The X11 window tests | What the GTK fixture tests do, and Xwayland and xwayland-satellite with on-demand activation support |
 
-The plain-command test leaves out, by name, a browser that the computer refuses
-a sandbox, which runs on no desktop there. It can show a browser dying for
-drawing with the graphics card only on a computer with an NVIDIA card, so on any
-other the gate says that the test ran in part.
+The plain-command test leaves out a browser that the computer refuses a sandbox,
+which runs on no desktop there, and the gate's summary names it. It can show a
+browser dying for drawing with the graphics card only on a computer with an
+NVIDIA card, so on any other the gate says that the test ran in part.
+
+A browser keeps its profile among the files of the private desktop it is shown
+on. These are removed when the test ends, even where a time limit, Ctrl+C or
+SIGKILL ends it.
 
 Run `scripts/gate --private-desktops --all` from the repository root to
 run this stage on its own. It names each omitted test and a missing
@@ -190,5 +200,5 @@ desktop with a scripted person. They show whether it had permission before it
 used that person's things, and whether it got in the way of their work.
 [Proving permission and presence](proving-permission.md) says how to run each.
 Their own tests are part of the Python suite and run no agent. The tests that
-stand a desktop up need the built binaries and what the private desktop tests
-need, and the test of an agent's confinement also needs bubblewrap.
+stand a desktop up build Waldo's programs first and need what the private
+desktop tests need. The test of an agent's confinement also needs bubblewrap.

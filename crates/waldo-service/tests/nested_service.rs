@@ -3817,8 +3817,14 @@ async fn a_list_takes_a_choice_and_a_drop_down_that_would_only_highlight_it_refu
     assert_eq!(titles, [Some("Waldo choices: Banana, Small")]);
 }
 
-/// A Chromium browser with a profile of its own in `root`.
-fn chromium(root: &TestDirectory) -> Command {
+/// Where a browser on `ambient` keeps its profile: among the desktop's own
+/// files, which go with the desktop even where the test is killed.
+fn browser_profile(ambient: &PrivateDesktop) -> PathBuf {
+    ambient.directory().join("home/profile")
+}
+
+/// A Chromium browser with a profile of its own on `ambient`.
+fn chromium(ambient: &PrivateDesktop) -> Command {
     let mut browser = Command::new(installed(&[
         "google-chrome-stable",
         "google-chrome",
@@ -3831,14 +3837,14 @@ fn chromium(root: &TestDirectory) -> Command {
         .args(["--no-first-run", "--no-default-browser-check"])
         .arg(format!(
             "--user-data-dir={}",
-            root.0.join("profile").display()
+            browser_profile(ambient).display()
         ));
     browser
 }
 
-/// Firefox with a profile of its own in `root`.
-fn firefox(root: &TestDirectory) -> Command {
-    let profile = root.0.join("profile");
+/// Firefox with a profile of its own on `ambient`.
+fn firefox(ambient: &PrivateDesktop) -> Command {
+    let profile = browser_profile(ambient);
     fs::create_dir(&profile).unwrap();
     let mut browser = Command::new(installed(&["firefox"]));
     browser
@@ -3850,30 +3856,44 @@ fn firefox(root: &TestDirectory) -> Command {
 
 /// Firefox in GTK's dark style, whatever the machine's own is. It then draws
 /// a dark line round its window, over the ring that shows where that is.
-fn dark_firefox(root: &TestDirectory) -> Command {
-    let mut browser = firefox(root);
+fn dark_firefox(ambient: &PrivateDesktop) -> Command {
+    let mut browser = firefox(ambient);
     browser.env("GTK_THEME", "Adwaita:dark");
     browser
 }
 
 /// Opens the page `fixture` in `browser` on `ambient`, its address ending in
-/// `query`.
-fn open_page(
-    ambient: &PrivateDesktop,
-    mut browser: Command,
-    fixture: &str,
-    query: &str,
-) -> Process {
-    let environment = ambient.launch_environment();
-    for name in environment.unset {
-        browser.env_remove(name);
-    }
-    browser
+/// `query`. The desktop ends the browser and removes what it wrote.
+fn open_page(ambient: &PrivateDesktop, browser: Command, fixture: &str, query: &str) -> Process {
+    // The browser begins once it is the desktop's, so that it starts no
+    // process that is not.
+    let mut launcher = Command::new("sh");
+    launcher
+        .args(["-c", "read -r start && exec \"$@\"", "_"])
+        .arg(browser.get_program())
+        .args(browser.get_args())
         .arg(page_address(fixture, query))
-        .envs(environment.set)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    Process(browser.spawn().unwrap())
+    let environment = ambient.launch_environment();
+    for name in environment.unset {
+        launcher.env_remove(name);
+    }
+    launcher
+        .envs(environment.set)
+        .env("TMPDIR", ambient.directory());
+    for (name, value) in browser.get_envs() {
+        launcher.env(
+            name,
+            value.expect("no browser is started without a variable"),
+        );
+    }
+    let mut launched = Process(launcher.spawn().unwrap());
+    ambient.adopt_launched(launched.0.id()).unwrap();
+    let mut start = launched.0.stdin.take().unwrap();
+    start.write_all(b"start\n").unwrap();
+    launched
 }
 
 fn page_address(fixture: &str, query: &str) -> String {
@@ -4063,7 +4083,7 @@ async fn a_chromium_page_is_read_and_worked_beside_the_focused_window() {
     let socket = root.0.join("controller.sock");
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let client = connect_daemon(&socket, "chromium-page").await;
-    let browser = chromium(&root);
+    let browser = chromium(&ambient);
     let (mut page, _windows) = OrderPage::open(&root, &ambient, client, browser).await;
 
     let select = || waldo_protocol::AccessibilityOperation::Select {};
@@ -4100,7 +4120,7 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
     let socket = root.0.join("controller.sock");
     let _daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
     let client = connect_daemon(&socket, "firefox-page").await;
-    let browser = firefox(&root);
+    let browser = firefox(&ambient);
     let (mut page, _windows) = OrderPage::open(&root, &ambient, client, browser).await;
 
     let select = || waldo_protocol::AccessibilityOperation::Select {};
@@ -4122,7 +4142,7 @@ async fn a_firefox_page_is_read_and_worked_beside_the_focused_window() {
 /// Fills in the login page `browser` opens, and works its address bar, each
 /// in one Act: first on a page as quick as it comes, with nothing read of its
 /// elements yet, and then on one whose script is busy with every key.
-async fn a_login_page_is_filled_in(name: &str, browser: fn(&TestDirectory) -> Command) {
+async fn a_login_page_is_filled_in(name: &str, browser: fn(&PrivateDesktop) -> Command) {
     use waldo_protocol::TextRoutePreference::Automatic;
     let mut page = LoginPage::open(name, browser, "").await;
 
@@ -4327,7 +4347,7 @@ async fn every_card_says_what_it_is(page: &mut LoginPage) {
 /// focus already in a field of the page and later already in the address bar.
 async fn a_browser_is_worked_from_its_first_act(
     name: &str,
-    browser: fn(&TestDirectory) -> Command,
+    browser: fn(&PrivateDesktop) -> Command,
 ) {
     use waldo_protocol::TextRoutePreference::Automatic;
     let text = |text: &str| typed(text, Automatic);
@@ -4391,14 +4411,14 @@ struct LoginPage {
 }
 
 impl LoginPage {
-    async fn open(name: &str, browser: fn(&TestDirectory) -> Command, query_part: &str) -> Self {
+    async fn open(name: &str, browser: fn(&PrivateDesktop) -> Command, query_part: &str) -> Self {
         let root = TestDirectory::new(name);
         let ambient =
             PrivateDesktop::start(&DesktopSpec::in_directory(root.0.join("ambient"))).unwrap();
         let socket = root.0.join("controller.sock");
         let daemon = Process(daemon_command(&socket, &ambient).spawn().unwrap());
         let mut client = connect_daemon(&socket, name).await;
-        let browser = open_page(&ambient, browser(&root), "login.html", query_part);
+        let browser = open_page(&ambient, browser(&ambient), "login.html", query_part);
         page_titled(&mut client, "Waldo login").await;
         let desktop = query(&mut client, Some(DesktopSelector::Live {})).await;
         Self {

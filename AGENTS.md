@@ -16,9 +16,9 @@ and runs the Cargo workspace, private desktop, live-session and Python
 launcher tests. CI runs `scripts/gate --all` on every push and pull
 request, including documentation changes. With `--all`, the gate
 continues through later stages after a failure and names failed stages.
-Its closing summary names each test it left out and why, and a full run
-fails where Cargo ignored a test that `scripts/gate` neither runs nor lists
-as opt-in.
+Its closing summary names each test it left out and why, and each browser that
+a test left out. A full run fails where Cargo ignored a test that
+`scripts/gate` neither runs nor lists as opt-in.
 The hosted job has a 60-minute limit.
 
 The gate runs from any shell and needs no Niri login. Its environment
@@ -35,10 +35,13 @@ decides where the live-session tests run.
   running systemd user manager.
 
 The Python launcher suite uses the same environment as the live-session
-tests when it is available. If the disposable session fails before the
-suite can run, `--all` records the failure and tries the Python tests
-without Niri. The installer readiness test that needs Niri is then
-skipped.
+tests when it is available. `scripts/run-python-tests.py` runs its tests several
+at a time, each in a process of its own, so a test may not count on a fixed
+path, port or display, or on the directory it is started in. One that runs
+Waldo's programs gets them from `scripts/tests/built_programs.py`. If the
+disposable session fails before the suite can run, `--all` records the failure
+and tries the Python tests without Niri. The installer readiness test that
+needs Niri is then skipped.
 
 The private desktop tests use neither session: those that need a compositor
 start nested ones of their own, and the gate names each test it omits and
